@@ -272,42 +272,142 @@
         const variants = Array.isArray(msg.variants) ? msg.variants : [];
         const updated = [...variants];
         let fetchedCount = 0;
+        let blockedCount = 0;
+        let redirectedCount = 0;
+        const maxFetch =
+          Number.isFinite(Number(msg.maxFetch)) && Number(msg.maxFetch) > 0
+            ? Number(msg.maxFetch)
+            : updated.length;
+        const isAuto = Boolean(msg.auto);
+        const isAmazon = adapter.name === 'amazon';
+        const isEbay = adapter.name === 'ebay';
+        const externalItemId =
+          msg.externalProductId ||
+          (isEbay && typeof adapter.extractItemId === 'function'
+            ? adapter.extractItemId(window.location.href)
+            : null);
 
+        if (!isAmazon && !isEbay) {
+          sendResponse({ ok: false, error: `Unsupported adapter: ${adapter.name}` });
+          return;
+        }
+        if (isEbay && !externalItemId) {
+          sendResponse({ ok: false, error: 'Missing eBay item ID for variation fetch.' });
+          return;
+        }
+
+        const pendingIndices = [];
         for (let i = 0; i < updated.length; i += 1) {
           const v = updated[i];
-          if (v.price != null && Number(v.price) > 0 && !v.needs_price_fetch) {
-            continue;
+          if (v.price != null && Number(v.price) > 0 && !v.needs_price_fetch) continue;
+          if (!v.id) continue;
+          if (isEbay && !/^\d{6,18}$/.test(String(v.id))) continue;
+          pendingIndices.push(i);
+        }
+
+        let targetIndices = pendingIndices;
+        if (isAuto && pendingIndices.length > maxFetch) {
+          // Prioritize one representative variant per unique non-color tier (e.g. Size / Storage / RAM / Bundle)
+          const prioritized = [];
+          const overflow = [];
+          const seenTiers = new Set();
+          for (const idx of pendingIndices) {
+            const opts = updated[idx]?.selected_options || {};
+            const tierKey = Object.entries(opts)
+              .filter(([k]) => !/^(colou?r|finish)$/i.test(String(k).trim()))
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, val]) => `${k}:${val}`)
+              .join('|');
+            if (tierKey && !seenTiers.has(tierKey)) {
+              seenTiers.add(tierKey);
+              prioritized.push(idx);
+            } else {
+              overflow.push(idx);
+            }
           }
-          if (!v.id || adapter.name !== 'amazon') {
-            continue;
+          targetIndices = [...prioritized, ...overflow].slice(0, maxFetch);
+        } else if (pendingIndices.length > maxFetch) {
+          targetIndices = pendingIndices.slice(0, maxFetch);
+        }
+
+        const fetchSingleVariant = async (idx) => {
+          const v = updated[idx];
+          const url = isAmazon
+            ? `${window.location.origin}/dp/${encodeURIComponent(v.id)}?th=1&psc=1`
+            : `${window.location.origin}/itm/${encodeURIComponent(externalItemId)}?var=${encodeURIComponent(v.id)}`;
+
+          const res = await fetch(url, { credentials: 'include' });
+          if (!res.ok) return;
+          const html = await res.text();
+          const parser = new DOMParser();
+          const doc = parser.parseFromString(html, 'text/html');
+          const extracted =
+            typeof adapter.extractPriceOnly === 'function'
+              ? adapter.extractPriceOnly(doc, url, v.currency || msg.currency || null)
+              : adapter.extractProduct(doc, url);
+
+          if (extracted?.blocked) {
+            blockedCount += 1;
+            return;
           }
+          if (extracted?.redirected) {
+            redirectedCount += 1;
+            return;
+          }
+          if (extracted?.price != null && Number(extracted.price) > 0) {
+            fetchedCount += 1;
+            updated[idx] = {
+              ...v,
+              price: Number(extracted.price),
+              original_price: extracted.original_price ?? v.original_price,
+              available: extracted.available ?? v.available,
+              images: extracted.images?.length ? extracted.images.slice(0, 5) : v.images,
+              needs_price_fetch: false,
+            };
+          }
+        };
+
+        const BATCH_SIZE = 3;
+        let completed = 0;
+        for (let b = 0; b < targetIndices.length; b += BATCH_SIZE) {
+          if (blockedCount >= 2) break;
+          const batch = targetIndices.slice(b, b + BATCH_SIZE);
+          await Promise.allSettled(batch.map((idx) => fetchSingleVariant(idx)));
+          completed += batch.length;
 
           chrome.runtime
             .sendMessage({
               type: 'LIMITRA_VARIANT_PROGRESS',
               queueId: msg.queueId,
-              current: i + 1,
-              total: updated.length,
+              current: completed,
+              total: targetIndices.length,
             })
             .catch(() => {});
 
-          try {
-            const url = `${window.location.origin}/dp/${encodeURIComponent(v.id)}?th=1&psc=1`;
-            const extracted = await fetchAndExtract(url);
-            if (extracted?.price) fetchedCount += 1;
-            updated[i] = {
-              ...v,
-              price: extracted?.price ?? v.price,
-              original_price: extracted?.original_price ?? v.original_price,
-              available: extracted?.available ?? v.available,
-              images: extracted?.images?.length ? extracted.images.slice(0, 5) : v.images,
-              needs_price_fetch: !extracted?.price,
-            };
-          } catch {
-            // keep existing variant entry
+          // Persist progress after every batch so partial results are never lost on timeout
+          chrome.runtime
+            .sendMessage({
+              type: 'LIMITRA_VARIANT_PARTIAL_UPDATE',
+              queueId: msg.queueId,
+              variants: updated,
+            })
+            .catch(() => {});
+
+          if (b + BATCH_SIZE < targetIndices.length) {
+            await new Promise((r) => setTimeout(r, isAuto ? 150 : 100));
           }
         }
-        sendResponse({ ok: true, variants: updated, fetchedCount });
+
+        const remainingCount = updated.filter((v) => v?.needs_price_fetch).length;
+        sendResponse({
+          ok: true,
+          variants: updated,
+          fetchedCount,
+          remainingCount,
+          blockedCount,
+          redirectedCount,
+          attemptedCount: targetIndices.length,
+        });
       })();
       return true;
     }

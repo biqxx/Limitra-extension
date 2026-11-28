@@ -294,13 +294,145 @@ async function fetchLimitraCategories(forceRefresh = false) {
   return list;
 }
 
-async function runAiReviewOnItem(itemId) {
+async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
+  const source = String(item?.source || '').toLowerCase();
+  if (
+    !item ||
+    (source !== 'amazon' && source !== 'ebay') ||
+    item.auto_price_fetched ||
+    !Array.isArray(item.variants) ||
+    !item.variants.some((v) => v?.needs_price_fetch)
+  ) {
+    return item;
+  }
+
+  try {
+    let targetTabId = preferredTabId;
+    if (!targetTabId) {
+      const urlPatterns =
+        source === 'amazon'
+          ? [
+              'https://*.amazon.com/*',
+              'https://*.amazon.co.uk/*',
+              'https://*.amazon.ca/*',
+              'https://*.amazon.de/*',
+              'https://*.amazon.fr/*',
+            ]
+          : ['https://*.ebay.com/*', 'https://*.ebay.co.uk/*', 'https://*.ebay.ca/*', 'https://*.ebay.de/*'];
+
+      const tabs = await chrome.tabs.query({ url: urlPatterns });
+      const extId = String(item.external_product_id || '').toUpperCase();
+      const targetTab =
+        tabs.find((t) => extId && String(t.url || '').toUpperCase().includes(extId)) ||
+        tabs.find((t) => t.active) ||
+        tabs[0];
+      targetTabId = targetTab?.id || null;
+    }
+
+    if (!targetTabId) {
+      await appendLog(
+        'warn',
+        'variant-prices',
+        `No open ${source} tab found to auto-fetch variation prices. Keep the ${source} tab open or click "Fetch Variation Prices".`,
+        { queueId: itemId }
+      );
+      return item;
+    }
+
+    let sendError = null;
+    const fetchPromise = chrome.tabs
+      .sendMessage(targetTabId, {
+        type: 'LIMITRA_FETCH_VARIANT_PRICES',
+        queueId: itemId,
+        externalProductId: item.external_product_id,
+        currency: item.currency || 'USD',
+        variants: item.variants,
+        maxFetch: 15,
+        auto: true,
+      })
+      .catch((err) => {
+        sendError = err?.message || String(err);
+        return null;
+      });
+
+    const timeoutToken = Symbol('timeout');
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(timeoutToken), 60000));
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
+
+    if (res === timeoutToken) {
+      // Preserve any partial variation prices already saved by LIMITRA_VARIANT_PARTIAL_UPDATE
+      const freshRes = await chrome.storage.local.get(['reviewQueue']);
+      const freshItem = (freshRes.reviewQueue || []).find((i) => i.queue_id === itemId);
+      await appendLog(
+        'warn',
+        'variant-prices',
+        `Auto-fetch timed out after 60s on ${source}; continuing AI review with any partial prices already saved.`,
+        { queueId: itemId }
+      );
+      return freshItem ? { ...item, variants: freshItem.variants || item.variants, auto_price_fetched: true } : item;
+    }
+
+    if (sendError) {
+      await appendLog(
+        'warn',
+        'variant-prices',
+        `Could not reach ${source} tab (${sendError}). Refresh the ${source} tab after reloading the extension.`,
+        { queueId: itemId }
+      );
+      return item;
+    }
+
+    if (res?.ok && Array.isArray(res.variants)) {
+      const updatedItem = {
+        ...item,
+        variants: res.variants,
+        auto_price_fetched: true,
+      };
+      const freshRes = await chrome.storage.local.get(['reviewQueue']);
+      const freshQueue = Array.isArray(freshRes.reviewQueue) ? freshRes.reviewQueue : [];
+      const freshIdx = freshQueue.findIndex((i) => i.queue_id === itemId);
+      if (freshIdx !== -1) {
+        freshQueue[freshIdx] = {
+          ...freshQueue[freshIdx],
+          variants: res.variants,
+          auto_price_fetched: true,
+        };
+        await chrome.storage.local.set({ reviewQueue: freshQueue });
+      }
+      await appendLog(
+        'info',
+        'variant-prices',
+        `Auto-fetched ${res.fetchedCount ?? 0}/${res.attemptedCount ?? 0} ${source} variation price(s)${res.remainingCount ? ` (${res.remainingCount} remaining)` : ''}${res.blockedCount ? ` · ${res.blockedCount} blocked` : ''}${res.redirectedCount ? ` · ${res.redirectedCount} redirected` : ''}.`,
+        { queueId: itemId }
+      );
+      return updatedItem;
+    }
+
+    await appendLog(
+      'warn',
+      'variant-prices',
+      `Auto-fetch returned no updates on ${source}${res?.error ? `: ${res.error}` : ''}.`,
+      { queueId: itemId }
+    );
+  } catch (err) {
+    await appendLog(
+      'warn',
+      'variant-prices',
+      `Skipped automatic ${source} variation price fetch: ${err?.message || 'tab unavailable'}`,
+      { queueId: itemId }
+    );
+  }
+
+  return item;
+}
+
+async function runAiReviewOnItem(itemId, preferredTabId = null) {
   const res = await chrome.storage.local.get(['reviewQueue']);
   const queue = Array.isArray(res.reviewQueue) ? res.reviewQueue : [];
   const idx = queue.findIndex((i) => i.queue_id === itemId);
   if (idx === -1) return null;
 
-  const item = queue[idx];
+  let item = queue[idx];
   const { token, authCredentials } = await getConfig();
   if (!token && !(authCredentials?.email && authCredentials?.password)) return item;
 
@@ -308,6 +440,7 @@ async function runAiReviewOnItem(itemId) {
   await chrome.storage.local.set({ reviewQueue: queue });
 
   try {
+    item = await autoFetchVariantPrices(itemId, item, preferredTabId);
     const limitraCategories = await fetchLimitraCategories(false).catch(() => []);
     const compactCategories = limitraCategories.map((c) => ({
       id: c.id,
@@ -386,7 +519,7 @@ async function runAiReviewOnItem(itemId) {
   return null;
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'LIMITRA_ADD_TO_REVIEW') {
     (async () => {
       try {
@@ -405,6 +538,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           added_at: new Date().toISOString(),
           review_status: 'pending',
           review_error: null,
+          auto_price_fetched: false,
           reviewed_name: product.title,
           reviewed_brand: product.brand || '',
           reviewed_description: product.description || '',
@@ -427,7 +561,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // Add first, then process asynchronously so add never fails if AI/API fails.
         sendResponse({ ok: true, count: queue.length, queueId });
         if (msg.autoProcess !== false) {
-          runAiReviewOnItem(queueId).catch(() => {});
+          runAiReviewOnItem(queueId, sender?.tab?.id || null).catch(() => {});
         }
       } catch (err) {
         await appendLog('error', 'queue:add', err?.message || 'Failed to add product to queue', msg?.payload);
@@ -551,6 +685,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         total: msg.total,
       },
     });
+    return false;
+  }
+
+  if (msg?.type === 'LIMITRA_VARIANT_PARTIAL_UPDATE' && msg.queueId && Array.isArray(msg.variants)) {
+    chrome.storage.local.get(['reviewQueue']).then((res) => {
+      const queue = Array.isArray(res.reviewQueue) ? res.reviewQueue : [];
+      const idx = queue.findIndex((i) => i.queue_id === msg.queueId);
+      if (idx !== -1) {
+        queue[idx] = { ...queue[idx], variants: msg.variants };
+        chrome.storage.local.set({ reviewQueue: queue });
+      }
+    }).catch(() => {});
     return false;
   }
 

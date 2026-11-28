@@ -295,7 +295,7 @@ function renderEditor(item) {
       <div class="card stack">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <strong>Variations (${(item.variants || []).length})</strong>
-          ${item.source === 'amazon' ? '<button id="ed-fetch-vars" class="btn btn-secondary">Fetch Variation Prices</button>' : ''}
+          ${item.source === 'amazon' || item.source === 'ebay' ? '<button id="ed-fetch-vars" class="btn btn-secondary">Fetch Variation Prices</button>' : ''}
         </div>
         ${variantsHtml || '<p class="muted">No variations detected for this product.</p>'}
       </div>
@@ -357,15 +357,24 @@ function renderEditor(item) {
 
   $('ed-fetch-vars')?.addEventListener('click', async () => {
     const btn = $('ed-fetch-vars');
+    const isEbay = item.source === 'ebay';
+    const siteLabel = isEbay ? 'eBay' : 'Amazon';
     btn.disabled = true;
     btn.textContent = 'Fetching…';
-    $('ed-status').textContent = 'Locating Amazon tab to fetch live variation prices…';
+    $('ed-status').textContent = `Locating ${siteLabel} tab to fetch live variation prices…`;
 
     try {
-      const tabs = await chrome.tabs.query({ url: ['https://*.amazon.com/*', 'https://*.amazon.co.uk/*', 'https://*.amazon.ca/*', 'https://*.amazon.de/*'] });
-      const targetTab = tabs.find((t) => t.active) || tabs[0];
+      const urlPatterns = isEbay
+        ? ['https://*.ebay.com/*', 'https://*.ebay.co.uk/*', 'https://*.ebay.ca/*', 'https://*.ebay.de/*']
+        : ['https://*.amazon.com/*', 'https://*.amazon.co.uk/*', 'https://*.amazon.ca/*', 'https://*.amazon.de/*', 'https://*.amazon.fr/*'];
+      const tabs = await chrome.tabs.query({ url: urlPatterns });
+      const extId = String(item.external_product_id || '').toUpperCase();
+      const targetTab =
+        tabs.find((t) => extId && String(t.url || '').toUpperCase().includes(extId)) ||
+        tabs.find((t) => t.active) ||
+        tabs[0];
       if (!targetTab?.id) {
-        $('ed-status').textContent = 'Open any Amazon tab first so variation prices can be fetched in your session.';
+        $('ed-status').textContent = `Open any ${siteLabel} tab first so variation prices can be fetched in your session.`;
         btn.disabled = false;
         btn.textContent = 'Fetch Variation Prices';
         return;
@@ -375,7 +384,7 @@ function renderEditor(item) {
         const p = changes?.variantFetchProgress?.newValue;
         if (p && p.queueId === item.queue_id) {
           btn.textContent = `Fetching ${p.current}/${p.total}…`;
-          $('ed-status').textContent = `Fetching variation ${p.current} of ${p.total} from Amazon…`;
+          $('ed-status').textContent = `Fetching variation ${p.current} of ${p.total} from ${siteLabel}…`;
         }
       };
       chrome.storage.onChanged.addListener(progressListener);
@@ -384,6 +393,8 @@ function renderEditor(item) {
         .sendMessage(targetTab.id, {
           type: 'LIMITRA_FETCH_VARIANT_PRICES',
           queueId: item.queue_id,
+          externalProductId: item.external_product_id,
+          currency: item.currency || 'USD',
           variants: item.variants || [],
         })
         .finally(() => {
@@ -395,6 +406,7 @@ function renderEditor(item) {
         const idx = reviewQueue.findIndex((i) => i.queue_id === item.queue_id);
         if (idx !== -1) {
           reviewQueue[idx].variants = res.variants;
+          reviewQueue[idx].auto_price_fetched = true;
           await chrome.storage.local.set({ reviewQueue });
           $('ed-status').textContent = `Fetched ${res.fetchedCount ?? 0} variation price(s). Running NGN quote…`;
           await chrome.runtime.sendMessage({ type: 'LIMITRA_RUN_REVIEW', queueId: item.queue_id });
@@ -402,7 +414,7 @@ function renderEditor(item) {
           return;
         }
       }
-      $('ed-status').textContent = 'Could not fetch variation prices. Refresh the Amazon tab and try again.';
+      $('ed-status').textContent = `Could not fetch variation prices. Refresh the ${siteLabel} tab and try again.`;
     } catch (err) {
       $('ed-status').textContent = err?.message || 'Failed to fetch variation prices.';
     } finally {

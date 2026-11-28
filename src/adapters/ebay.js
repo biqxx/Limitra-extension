@@ -62,29 +62,74 @@
     return '';
   }
 
-  function extractEbayMoney(node) {
+  function extractMoneyCandidates(node, out = [], depth = 0) {
+    if (node == null || depth > 4) return out;
+    if (typeof node === 'number' || typeof node === 'string') {
+      const s = cleanText(node);
+      if (s) out.push(s);
+      return out;
+    }
+    if (Array.isArray(node)) {
+      const joined = cleanText(node.map((t) => (typeof t === 'string' ? t : t?.text || '')).join(' '));
+      if (joined) out.push(joined);
+      return out;
+    }
+    if (typeof node === 'object') {
+      if (Array.isArray(node.textSpans)) {
+        const spanText = cleanText(node.textSpans.map((t) => t?.text || '').join(' '));
+        if (spanText) out.push(spanText);
+      }
+      if (typeof node.accessibilityText === 'string' && node.accessibilityText.trim()) {
+        out.push(cleanText(node.accessibilityText));
+      }
+      if (typeof node.displayPrice === 'string' && node.displayPrice.trim()) {
+        out.push(cleanText(node.displayPrice));
+      }
+      if (typeof node.formattedValue === 'string' && node.formattedValue.trim()) {
+        out.push(cleanText(node.formattedValue));
+      }
+      if (typeof node.text === 'string' && node.text.trim()) {
+        out.push(cleanText(node.text));
+      }
+
+      const nestedKeys = ['convertedFromValue', 'value', 'price', 'amount', 'convertedFromPrice'];
+      for (const key of nestedKeys) {
+        if (node[key] != null) {
+          extractMoneyCandidates(node[key], out, depth + 1);
+        }
+      }
+    }
+    return out;
+  }
+
+  function candidateMatchesCurrency(text, preferredCurrency) {
+    if (!preferredCurrency) return false;
+    const raw = String(text || '').toUpperCase();
+    if (preferredCurrency === 'USD') return /US\s*\$|\bUSD\b|^\s*\$/.test(raw);
+    if (preferredCurrency === 'GBP') return /£|\bGBP\b/.test(raw);
+    if (preferredCurrency === 'EUR') return /€|\bEUR\b/.test(raw);
+    if (preferredCurrency === 'CAD') return /CA\$|\bCAD\b/.test(raw);
+    if (preferredCurrency === 'NGN') return /₦|\bNGN\b/.test(raw);
+    return raw.includes(preferredCurrency);
+  }
+
+  function extractEbayMoney(node, preferredCurrency = null) {
     if (node == null) return null;
     if (typeof node === 'number' || typeof node === 'string') {
       return parsePrice(node);
     }
-    if (typeof node === 'object') {
-      const candidates = [
-        node.value?.value,
-        node.value,
-        node.amount?.value,
-        node.amount,
-        node.convertedFromValue?.value,
-        node.convertedFromValue,
-        node.displayPrice,
-        node.formattedValue,
-        Array.isArray(node.textSpans) ? node.textSpans.map((t) => t?.text || '').join(' ') : null,
-      ];
+    const candidates = extractMoneyCandidates(node);
+    if (preferredCurrency) {
       for (const c of candidates) {
-        if (c != null && typeof c !== 'object') {
+        if (candidateMatchesCurrency(c, preferredCurrency)) {
           const parsed = parsePrice(c);
           if (parsed != null) return parsed;
         }
       }
+    }
+    for (const c of candidates) {
+      const parsed = parsePrice(c);
+      if (parsed != null) return parsed;
     }
     return null;
   }
@@ -114,6 +159,7 @@
       let text = s.textContent || '';
       if (
         !text.includes('itemVariationsMap') &&
+        !text.includes('variationsMap') &&
         !text.includes('variationMap') &&
         !text.includes('menuItemMap') &&
         !text.includes('menuModels')
@@ -122,15 +168,24 @@
       }
 
       if (
-        (text.includes('\\"itemVariationsMap\\"') || text.includes('\\"menuItemMap\\"')) &&
-        !text.includes('"itemVariationsMap"')
+        (text.includes('\\"itemVariationsMap\\"') ||
+          text.includes('\\"variationsMap\\"') ||
+          text.includes('\\"menuItemMap\\"')) &&
+        !text.includes('"itemVariationsMap"') &&
+        !text.includes('"variationsMap"')
       ) {
         text = text.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
       }
 
-      if (!variationMap && (text.includes('itemVariationsMap') || text.includes('variationMap'))) {
+      if (
+        !variationMap &&
+        (text.includes('itemVariationsMap') ||
+          text.includes('variationsMap') ||
+          text.includes('variationMap'))
+      ) {
         variationMap =
           extractBalancedJson(text, /"itemVariationsMap"\s*:/) ||
+          extractBalancedJson(text, /"variationsMap"\s*:/) ||
           extractBalancedJson(text, /"variationMap"\s*:/);
       }
 
@@ -150,7 +205,45 @@
     return { variationMap, menuModels, menuItemMap };
   }
 
-  function buildMskuLookups(menuModels, menuItemMap) {
+  function extractDomMenuLabels(doc) {
+    const labels = [];
+    const containers = Array.from(
+      doc.querySelectorAll(
+        '.x-msku__box-cont, [data-testid="x-msku"] .x-msku__box-cont, .vim.x-msku .x-msku__box-cont, .x-msku-evo .x-msku__box-cont'
+      )
+    );
+    for (const box of containers) {
+      const raw = cleanText(
+        box.querySelector(
+          '.x-msku__label-text, .x-msku__label, .listbox-button__label, label, .form-label'
+        )?.textContent || ''
+      )
+        .replace(/[:*]+$/, '')
+        .replace(/^Select\s+/i, '')
+        .trim();
+      if (raw) labels.push(raw);
+    }
+    if (labels.length === 0) {
+      const selects = Array.from(
+        doc.querySelectorAll('select.x-msku__select-box, select[id^="msku-sel"], select.msku-sel')
+      );
+      for (const sel of selects) {
+        const wrapper = sel.closest('.x-msku__box-cont, .msku-sel, div') || sel.parentElement;
+        const raw = cleanText(
+          sel.getAttribute('aria-label') ||
+            wrapper?.querySelector('label, .x-msku__label-text')?.textContent ||
+            ''
+        )
+          .replace(/[:*]+$/, '')
+          .replace(/^Select\s+/i, '')
+          .trim();
+        if (raw) labels.push(raw);
+      }
+    }
+    return labels;
+  }
+
+  function buildMskuLookups(menuModels, menuItemMap, domLabels = []) {
     const menusList = Array.isArray(menuModels)
       ? menuModels
       : menuModels && typeof menuModels === 'object'
@@ -161,12 +254,19 @@
     const menuLabelByIndex = {};
     const menuLabelByValueId = {};
 
+    domLabels.forEach((lbl, idx) => {
+      if (lbl) menuLabelByIndex[String(idx)] = lbl;
+    });
+
     menusList.forEach((menu, idx) => {
       if (!menu || typeof menu !== 'object') return;
       const label =
         extractEbayText(menu.displayName) ||
+        extractEbayText(menu.displayLabel) ||
+        extractEbayText(menu.aspectName) ||
         extractEbayText(menu.name) ||
         extractEbayText(menu.label) ||
+        domLabels[idx] ||
         `Option ${idx + 1}`;
       menuLabelByIndex[String(idx)] = label;
       if (menu.id != null) menuLabelByIndex[String(menu.id)] = label;
@@ -363,10 +463,35 @@
   function extractEbayVariants(doc, currency, baseImages, basePrice = null) {
     const variants = [];
     const { variationMap, menuModels, menuItemMap } = parseMskuFromScripts(doc);
+    const domLabels = extractDomMenuLabels(doc);
     const { menusList, itemsObj, menuLabelByIndex, menuLabelByValueId } = buildMskuLookups(
       menuModels,
-      menuItemMap
+      menuItemMap,
+      domLabels
     );
+
+    // Build a variationId -> { selected, images } lookup from menuItemMap.matchingVariationIds
+    // so variationsMap entries that omit traitValuesMap still get human-readable labels (e.g. "Laptop Only / 16G+512G")
+    const menuSelectedByVarId = new Map();
+    if (Object.keys(itemsObj).length > 0) {
+      for (const [valId, item] of Object.entries(itemsObj)) {
+        if (!item || typeof item !== 'object') continue;
+        const valText = extractEbayText(item);
+        if (!valText) continue;
+        const label = menuLabelByValueId[String(valId)] || domLabels[0] || 'Option';
+        const img = extractOptionImage(item);
+        const matchingIds = Array.isArray(item.matchingVariationIds)
+          ? item.matchingVariationIds
+          : [];
+        for (const rawVid of matchingIds) {
+          const vid = String(rawVid);
+          const existing = menuSelectedByVarId.get(vid) || { selected: {}, images: [] };
+          existing.selected[label] = valText;
+          if (img) existing.images.push(img);
+          menuSelectedByVarId.set(vid, existing);
+        }
+      }
+    }
 
     if (variationMap && typeof variationMap === 'object') {
       for (const [varId, entry] of Object.entries(variationMap)) {
@@ -382,7 +507,9 @@
           const resolvedLabel =
             menuLabelByValueId[valKey] ||
             menuLabelByIndex[String(rawKey)] ||
-            (!/^\d+$/.test(String(rawKey)) ? cleanText(rawKey) : `Option ${Number(rawKey) + 1}`);
+            (!/^\d+$/.test(String(rawKey))
+              ? cleanText(rawKey)
+              : domLabels[Number(rawKey)] || `Option ${Number(rawKey) + 1}`);
           const resolvedValue = menuItem
             ? extractEbayText(menuItem) || valKey
             : cleanText(extractEbayText(rawVal) || valKey);
@@ -395,25 +522,33 @@
           if (optImg) variantImages.push(optImg);
         }
 
+        if (Object.keys(selected).length === 0) {
+          const fallbackMeta = menuSelectedByVarId.get(String(entry.variationId || varId));
+          if (fallbackMeta) {
+            Object.assign(selected, fallbackMeta.selected);
+            if (fallbackMeta.images.length) variantImages.push(...fallbackMeta.images);
+          }
+        }
+
         const entryImg = normalizeEbayImageUrl(
           entry.pictureUrl || entry.imageUrl || entry.image?.URL || entry.image?.url || ''
         );
         if (entryImg) variantImages.unshift(entryImg);
 
-        const priceVal =
-          extractEbayMoney(entry.price) ??
-          extractEbayMoney(entry.binModel?.price) ??
-          extractEbayMoney(entry.binModel?.price?.price) ??
-          extractEbayMoney(entry.convertedFromPrice) ??
-          extractEbayMoney(entry.binModel?.convertedPrice) ??
-          basePrice ??
+        const ownPriceVal =
+          extractEbayMoney(entry.price, currency) ??
+          extractEbayMoney(entry.binModel?.price, currency) ??
+          extractEbayMoney(entry.binModel?.price?.price, currency) ??
+          extractEbayMoney(entry.convertedFromPrice, currency) ??
+          extractEbayMoney(entry.binModel?.convertedPrice, currency) ??
           null;
+        const priceVal = ownPriceVal ?? basePrice ?? null;
 
         const origPriceVal =
-          extractEbayMoney(entry.originalPrice) ??
-          extractEbayMoney(entry.strikethroughPrice) ??
-          extractEbayMoney(entry.binModel?.originalPrice) ??
-          extractEbayMoney(entry.binModel?.strikethroughPrice) ??
+          extractEbayMoney(entry.originalPrice, currency) ??
+          extractEbayMoney(entry.strikethroughPrice, currency) ??
+          extractEbayMoney(entry.binModel?.originalPrice, currency) ??
+          extractEbayMoney(entry.binModel?.strikethroughPrice, currency) ??
           null;
 
         const rawQty =
@@ -445,6 +580,7 @@
             variantImages.length > 0
               ? uniqueStrings(variantImages, 3)
               : baseImages.slice(0, 1),
+          needs_price_fetch: Boolean(ownPriceVal == null),
         });
       }
       if (variants.length > 0) return variants;
@@ -508,6 +644,7 @@
           stock: null,
           images:
             entry.images.length > 0 ? uniqueStrings(entry.images, 3) : baseImages.slice(0, 1),
+          needs_price_fetch: true,
         });
       }
       if (variants.length > 0) return variants;
@@ -655,6 +792,60 @@
     };
   }
 
+  function extractPriceOnly(doc = document, pageUrl = window.location.href, preferredCurrency = null) {
+    const primaryEls = Array.from(
+      doc.querySelectorAll(
+        '.x-price-primary span.ux-textspans, [data-testid="x-price-primary"] span.ux-textspans, .x-price-approx__price span.ux-textspans, #prcIsum, #mm-saleDscPrc'
+      )
+    );
+    const texts = primaryEls.map((el) => cleanText(el.textContent)).filter(Boolean);
+    const metaPrice = doc.querySelector('meta[itemprop="price"]')?.getAttribute('content');
+    if (metaPrice) texts.push(metaPrice);
+
+    let price = null;
+    if (preferredCurrency) {
+      for (const t of texts) {
+        if (candidateMatchesCurrency(t, preferredCurrency)) {
+          const p = parsePrice(t);
+          if (p != null) {
+            price = p;
+            break;
+          }
+        }
+      }
+    }
+    if (price == null) {
+      for (const t of texts) {
+        const p = parsePrice(t);
+        if (p != null) {
+          price = p;
+          break;
+        }
+      }
+    }
+
+    const originalPriceText =
+      doc.querySelector(
+        '.x-price-was span.ux-textspans, .ux-textspans--STRIKETHROUGH, #orgPrc'
+      )?.textContent || '';
+    const originalPrice = parsePrice(originalPriceText);
+    const available = !/this listing was ended|out of stock/i.test(
+      doc.querySelector('.x-status-message, #vi-statusmessage-panel')?.textContent || ''
+    );
+    const firstImg = normalizeEbayImageUrl(
+      doc.querySelector('.ux-image-carousel-item.active img, .ux-image-carousel-item img, #icImg')?.getAttribute('data-zoom-src') ||
+        doc.querySelector('.ux-image-carousel-item.active img, .ux-image-carousel-item img, #icImg')?.getAttribute('src') ||
+        ''
+    );
+
+    return {
+      price,
+      original_price: originalPrice,
+      available,
+      images: firstImg ? [firstImg] : [],
+    };
+  }
+
   globalNS.ebay = {
     name: 'ebay',
     label: 'eBay',
@@ -662,6 +853,8 @@
     isProductPage,
     findProductCards,
     extractProduct,
+    extractPriceOnly,
+    extractItemId,
   };
 })();
 

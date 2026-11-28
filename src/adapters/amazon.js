@@ -255,13 +255,32 @@
   }
 
   function extractAmazonPrice(doc, hostname) {
+    // 1. Amazon's exact hidden buybox price input for the currently loaded ASIN
+    const twisterHiddenPrice = doc.querySelector('#twister-plus-price-data-price')?.getAttribute('value');
+    const twisterHiddenCurr = doc.querySelector('#twister-plus-price-data-price-unit')?.getAttribute('value') || '';
+    const parsedHidden = parsePrice(twisterHiddenPrice);
+    if (parsedHidden) {
+      return { price: parsedHidden, currency: detectCurrency(twisterHiddenCurr, hostname) };
+    }
+
     const selectors = [
       '#corePriceDisplay_desktop_feature_div .a-price.priceToPay .a-offscreen',
+      '#corePriceDisplay_desktop_feature_div .apexPriceToPay .a-offscreen',
       '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen',
       '#corePrice_feature_div .a-price.priceToPay .a-offscreen',
+      '#corePrice_feature_div .apexPriceToPay .a-offscreen',
       '#corePrice_feature_div .a-price .a-offscreen',
+      '#apex_desktop .a-price.priceToPay .a-offscreen',
+      '#apex_desktop .apexPriceToPay .a-offscreen',
+      '#apex_desktop .a-price .a-offscreen',
+      '#desktop_buybox .a-price.priceToPay .a-offscreen',
+      '#desktop_buybox .a-price .a-offscreen',
+      '#buybox .a-price .a-offscreen',
       '.a-price.apexPriceToPay .a-offscreen',
       '#tp_price_block_total_price_ww .a-offscreen',
+      '#usedBuySection .a-color-price',
+      '#olp_feature_div .a-color-price',
+      '#tmmSwatches .swatchElement.selected .a-color-price',
       '#priceblock_ourprice',
       '#priceblock_dealprice',
       '#priceblock_saleprice',
@@ -448,6 +467,43 @@
     };
   }
 
+  function extractPriceOnly(doc = document, pageUrl = window.location.href) {
+    const requestedAsin = extractAsin(pageUrl);
+    const loadedAsin = (
+      doc.querySelector('#ASIN')?.value ||
+      doc.querySelector('input[name="ASIN"]')?.value ||
+      ''
+    )
+      .trim()
+      .toUpperCase();
+
+    // Detect Amazon CAPTCHA / robot check page or redirect to a different ASIN
+    if (doc.querySelector('form[action*="/errors/validateCaptcha"]')) {
+      return { price: null, blocked: true };
+    }
+    if (requestedAsin && loadedAsin && loadedAsin !== requestedAsin) {
+      return { price: null, redirected: true, loadedAsin };
+    }
+
+    const { price } = extractAmazonPrice(doc, window.location.hostname);
+    const originalPriceText =
+      doc.querySelector('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')?.textContent ||
+      doc.querySelector('.basisPrice .a-offscreen')?.textContent ||
+      '';
+    const originalPrice = parsePrice(originalPriceText);
+    const availText = cleanText(doc.querySelector('#availability')?.textContent);
+    const available = !/currently unavailable|out of stock/i.test(availText);
+    const mainImg = doc.querySelector('#landingImage, #imgBlkFront');
+    const imgSrc = mainImg?.getAttribute('data-old-hires') || mainImg?.getAttribute('src') || '';
+
+    return {
+      price,
+      original_price: originalPrice,
+      available,
+      images: imgSrc ? [imgSrc.replace(/\._[A-Z0-9_,]+_\./i, '._AC_SL1500_.')] : [],
+    };
+  }
+
   globalNS.amazon = {
     name: 'amazon',
     label: 'Amazon',
@@ -455,6 +511,7 @@
     isProductPage,
     findProductCards,
     extractProduct,
+    extractPriceOnly,
   };
 })();
 
