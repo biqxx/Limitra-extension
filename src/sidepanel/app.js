@@ -237,11 +237,11 @@ function renderEditor(item) {
   const variantsHtml = (item.variants || [])
     .map(
       (v, idx) => `
-      <div class="variant-row">
-        <input type="checkbox" class="var-keep" data-idx="${idx}" checked />
+      <div class="variant-row"${v.available === false ? ' style="opacity:0.6"' : ''}>
+        <input type="checkbox" class="var-keep" data-idx="${idx}" ${v.available === false ? '' : 'checked'} />
         <div>
           <strong>${escapeHtml(v.value || Object.values(v.selected_options || {}).join(' / '))}</strong>
-          <div class="muted">${escapeHtml(v.sku || v.id || '')} · ${(v.images || []).length} img(s)</div>
+          <div class="muted">${escapeHtml(v.sku || v.id || '')} · ${(v.images || []).length} img(s)${v.available === false ? ' · <span style="color:#f87171">Out of stock</span>' : ''}</div>
         </div>
         <input type="number" step="0.01" class="var-price" data-idx="${idx}" value="${v.price ?? item.price ?? ''}" placeholder="Price" />
         <div class="muted">${v.proposed_price_ngn ? `₦${Number(v.proposed_price_ngn).toLocaleString()}` : (item.quote?.proposed_price_ngn ? `₦${Number(item.quote.proposed_price_ngn).toLocaleString()}` : '—')}</div>

@@ -403,6 +403,14 @@
               ajaxHits += 1;
             } else {
               noOfferCount += 1;
+              if (extracted?.noOffer) {
+                updated[idx] = {
+                  ...v,
+                  available: false,
+                  stock: 0,
+                  needs_price_fetch: false,
+                };
+              }
               if (!sampleError) {
                 sampleError = `No price in AOD for ${v.id} (${aodText.length}B): ${extracted?.snippet || 'no matching selector'}`;
               }
@@ -456,15 +464,14 @@
           }
         };
 
-        const BATCH_SIZE = 3;
+        const WORKER_COUNT = Math.min(6, Math.max(1, targetIndices.length));
+        let nextCursor = 0;
         let completed = 0;
-        for (let b = 0; b < targetIndices.length; b += BATCH_SIZE) {
-          if (blockedCount >= 2) break;
-          if (fetchedCount === 0 && httpErrorCount >= 6) break;
-          const batch = targetIndices.slice(b, b + BATCH_SIZE);
-          await Promise.allSettled(batch.map((idx) => fetchSingleVariant(idx)));
-          completed += batch.length;
 
+        const shouldStop = () =>
+          blockedCount >= 2 || (fetchedCount === 0 && httpErrorCount >= 6);
+
+        const reportProgress = (forceSave = false) => {
           chrome.runtime
             .sendMessage({
               type: 'LIMITRA_VARIANT_PROGRESS',
@@ -474,19 +481,34 @@
             })
             .catch(() => {});
 
-          // Persist progress after every batch so partial results are never lost on timeout
-          chrome.runtime
-            .sendMessage({
-              type: 'LIMITRA_VARIANT_PARTIAL_UPDATE',
-              queueId: msg.queueId,
-              variants: updated,
-            })
-            .catch(() => {});
-
-          if (b + BATCH_SIZE < targetIndices.length) {
-            await new Promise((r) => setTimeout(r, isAuto ? 150 : 100));
+          if (forceSave || completed % 6 === 0 || completed === targetIndices.length) {
+            chrome.runtime
+              .sendMessage({
+                type: 'LIMITRA_VARIANT_PARTIAL_UPDATE',
+                queueId: msg.queueId,
+                variants: updated,
+              })
+              .catch(() => {});
           }
-        }
+        };
+
+        const runWorker = async () => {
+          while (!shouldStop()) {
+            const pos = nextCursor;
+            if (pos >= targetIndices.length) break;
+            nextCursor += 1;
+            try {
+              await fetchSingleVariant(targetIndices[pos]);
+            } catch {
+              // continue to next variant
+            }
+            completed += 1;
+            reportProgress(false);
+          }
+        };
+
+        await Promise.all(Array.from({ length: WORKER_COUNT }, () => runWorker()));
+        reportProgress(true);
 
         const elapsedSec = Math.max(0.01, (performance.now() - startedAt) / 1000);
         const remainingCount = updated.filter((v) => v?.needs_price_fetch).length;

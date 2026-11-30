@@ -652,8 +652,9 @@
     }
 
     if (price == null) {
+      const isAodFragment = /id=["']aod-|all-offers-display|aod-offer/i.test(rawText);
       const textSnippet = cleanText(doc.body?.textContent || rawText).slice(0, 180);
-      return { price: null, noOffer: true, snippet: textSnippet };
+      return { price: null, noOffer: isAodFragment, snippet: textSnippet };
     }
 
     const origText = doc.querySelector('#aod-pinned-offer [data-a-strike="true"] .a-offscreen, .basisPrice .a-offscreen')?.textContent || '';
