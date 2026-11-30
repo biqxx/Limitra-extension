@@ -347,28 +347,45 @@
           if (!sampleError && reason) sampleError = reason;
         };
 
+        // Resolve working Amazon AOD endpoint path once on the first ASIN (no /dp/ fallback)
+        const amazonAodTemplates = [
+          (asin) => `${window.location.origin}/gp/product/ajax/aodAjaxMain?asin=${encodeURIComponent(asin)}&pc=dp`,
+          (asin) => `${window.location.origin}/gp/aod/ajax?asin=${encodeURIComponent(asin)}&pc=dp`,
+        ];
+        let activeAodTemplateIdx = 0;
+
         const fetchSingleVariant = async (idx) => {
           const v = updated[idx];
           let extracted = null;
 
-          // Amazon (TEST BRANCH): ONLY call lightweight aodAjaxMain endpoint — NO full /dp/ fallback
+          // Amazon (TEST BRANCH): ONLY call lightweight AOD AJAX endpoint — NO full /dp/ fallback
           if (isAmazon) {
-            const aodUrl = `${window.location.origin}/gp/product/ajax/ref=dp_aod_ALL_mbc?asin=${encodeURIComponent(v.id)}&pc=dp&experienceId=aodAjaxMain`;
-            requestsDone += 1;
-            const aodRes = await fetch(aodUrl, {
-              credentials: 'include',
-              headers: {
-                Accept: 'text/html, */*; q=0.01',
-                'X-Requested-With': 'XMLHttpRequest',
-              },
-            });
+            let aodRes = null;
+            let usedUrl = '';
+            for (let attempt = activeAodTemplateIdx; attempt < amazonAodTemplates.length; attempt += 1) {
+              usedUrl = amazonAodTemplates[attempt](v.id);
+              requestsDone += 1;
+              aodRes = await fetch(usedUrl, {
+                credentials: 'include',
+                headers: {
+                  Accept: 'text/html, */*; q=0.01',
+                  'X-Requested-With': 'XMLHttpRequest',
+                },
+              });
+              if (aodRes.status === 404 && attempt + 1 < amazonAodTemplates.length) {
+                activeAodTemplateIdx = attempt + 1;
+                continue;
+              }
+              break;
+            }
+            if (!aodRes) return;
             if (aodRes.status === 429 || aodRes.status === 503) {
               recordBlock(`HTTP ${aodRes.status} on ${v.id}`);
               return;
             }
             if (!aodRes.ok) {
               httpErrorCount += 1;
-              if (!sampleError) sampleError = `HTTP ${aodRes.status} on ${v.id}`;
+              if (!sampleError) sampleError = `HTTP ${aodRes.status} on ${usedUrl}`;
               return;
             }
             const aodText = await aodRes.text();
@@ -387,7 +404,7 @@
             } else {
               noOfferCount += 1;
               if (!sampleError) {
-                sampleError = `No price in aodAjaxMain for ${v.id} (${aodText.length}B): ${extracted?.snippet || 'no matching selector'}`;
+                sampleError = `No price in AOD for ${v.id} (${aodText.length}B): ${extracted?.snippet || 'no matching selector'}`;
               }
               return;
             }
@@ -443,6 +460,7 @@
         let completed = 0;
         for (let b = 0; b < targetIndices.length; b += BATCH_SIZE) {
           if (blockedCount >= 2) break;
+          if (fetchedCount === 0 && httpErrorCount >= 6) break;
           const batch = targetIndices.slice(b, b + BATCH_SIZE);
           await Promise.allSettled(batch.map((idx) => fetchSingleVariant(idx)));
           completed += batch.length;
