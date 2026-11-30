@@ -295,7 +295,7 @@ function renderEditor(item) {
       <div class="card stack">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <strong>Variations (${(item.variants || []).length})</strong>
-          ${item.source === 'amazon' || item.source === 'ebay' ? '<button id="ed-fetch-vars" class="btn btn-secondary">Fetch Variation Prices</button>' : ''}
+          ${item.source === 'amazon' || item.source === 'ebay' || item.source === 'walmart' ? '<button id="ed-fetch-vars" class="btn btn-secondary">Fetch Variation Prices</button>' : ''}
         </div>
         ${variantsHtml || '<p class="muted">No variations detected for this product.</p>'}
       </div>
@@ -358,7 +358,8 @@ function renderEditor(item) {
   $('ed-fetch-vars')?.addEventListener('click', async () => {
     const btn = $('ed-fetch-vars');
     const isEbay = item.source === 'ebay';
-    const siteLabel = isEbay ? 'eBay' : 'Amazon';
+    const isWalmart = item.source === 'walmart';
+    const siteLabel = isEbay ? 'eBay' : isWalmart ? 'Walmart' : 'Amazon';
     btn.disabled = true;
     btn.textContent = 'Fetching…';
     $('ed-status').textContent = `Locating ${siteLabel} tab to fetch live variation prices…`;
@@ -366,7 +367,9 @@ function renderEditor(item) {
     try {
       const urlPatterns = isEbay
         ? ['https://*.ebay.com/*', 'https://*.ebay.co.uk/*', 'https://*.ebay.ca/*', 'https://*.ebay.de/*']
-        : ['https://*.amazon.com/*', 'https://*.amazon.co.uk/*', 'https://*.amazon.ca/*', 'https://*.amazon.de/*', 'https://*.amazon.fr/*'];
+        : isWalmart
+          ? ['https://*.walmart.com/*']
+          : ['https://*.amazon.com/*', 'https://*.amazon.co.uk/*', 'https://*.amazon.ca/*', 'https://*.amazon.de/*', 'https://*.amazon.fr/*'];
       const tabs = await chrome.tabs.query({ url: urlPatterns });
       const extId = String(item.external_product_id || '').toUpperCase();
       const targetTab =

@@ -504,6 +504,167 @@
     };
   }
 
+  function getTwisterContext(doc = document) {
+    let parentAsin = '';
+    let rid = '';
+    const scripts = Array.from(doc.querySelectorAll('script'));
+    for (const s of scripts) {
+      const text = s.textContent || '';
+      if (!parentAsin && text.includes('parentAsin')) {
+        const m = text.match(/"parentAsin"\s*:\s*"([A-Z0-9]{10})"/);
+        if (m) parentAsin = m[1];
+      }
+      if (!rid && (text.includes('requestId') || text.includes('rid='))) {
+        const m =
+          text.match(/"requestId"\s*:\s*"([A-Z0-9]{10,30})"/) ||
+          text.match(/rid=([A-Z0-9]{10,30})/);
+        if (m) rid = m[1];
+      }
+      if (parentAsin && rid) break;
+    }
+    if (!parentAsin) {
+      parentAsin = (
+        doc.querySelector('#ASIN')?.value ||
+        extractAsin(doc.location?.href || window.location.href) ||
+        ''
+      )
+        .trim()
+        .toUpperCase();
+    }
+    let sid = '';
+    try {
+      const cookieMatch = String(doc.cookie || '').match(/(?:^|;\s*)session-id=([^;]+)/);
+      if (cookieMatch) sid = decodeURIComponent(cookieMatch[1]);
+    } catch {
+      // ignore
+    }
+    return { parentAsin, rid, sid };
+  }
+
+  function extractPriceFromAjaxPayload(rawText, requestedAsin = null) {
+    if (!rawText) return { price: null };
+    if (/validateCaptcha|Type the characters you see in this image/i.test(rawText)) {
+      return { price: null, blocked: true };
+    }
+
+    // Amazon /gp/twister/ajaxv2 returns "&&&"-delimited JSON feature chunks
+    let htmlChunks = [];
+    if (rawText.includes('&&&')) {
+      const parts = rawText.split('&&&');
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (!trimmed || !trimmed.startsWith('{')) continue;
+        const obj = parseJsonSafe(trimmed);
+        if (!obj || typeof obj !== 'object') continue;
+        const val = obj.Value || obj.value;
+        if (val && typeof val === 'object' && val.content && typeof val.content === 'object') {
+          for (const v of Object.values(val.content)) {
+            if (typeof v === 'string' && v.trim()) htmlChunks.push(v);
+          }
+        } else if (typeof val === 'string' && val.trim()) {
+          htmlChunks.push(val);
+        }
+      }
+    }
+
+    const combinedHtml = htmlChunks.length > 0 ? htmlChunks.join('\n') : rawText;
+
+    // Check if the fragment explicitly reports a different loaded ASIN
+    if (requestedAsin) {
+      const asinMatch = combinedHtml.match(/id=["']ASIN["'][^>]*value=["']([A-Z0-9]{10})["']/i);
+      if (asinMatch && asinMatch[1].toUpperCase() !== String(requestedAsin).toUpperCase()) {
+        return { price: null, redirected: true, loadedAsin: asinMatch[1].toUpperCase() };
+      }
+    }
+
+    const parser = new DOMParser();
+    const fragDoc = parser.parseFromString(combinedHtml, 'text/html');
+    let { price } = extractAmazonPrice(fragDoc, window.location.hostname);
+
+    if (price == null) {
+      // Direct regex sweep over unescaped fragment text (catches JSON-embedded prices)
+      const unescaped = rawText.replace(/\\"/g, '"').replace(/\\\//g, '/');
+      const hiddenMatch =
+        unescaped.match(/id="twister-plus-price-data-price"[^>]*value="([\d.,]+)"/i) ||
+        unescaped.match(/value="([\d.,]+)"[^>]*id="twister-plus-price-data-price"/i) ||
+        unescaped.match(/"priceAmount"\s*:\s*"?([\d.]+)"?/i) ||
+        unescaped.match(/priceToPay[\s\S]{0,400}?a-offscreen[^>]*>\s*\$?([\d,]+\.\d{2})/i);
+      if (hiddenMatch) {
+        price = parsePrice(hiddenMatch[1]);
+      }
+    }
+
+    const originalPriceText =
+      fragDoc.querySelector('[data-a-strike="true"] .a-offscreen, .basisPrice .a-offscreen')?.textContent || '';
+    const originalPrice = parsePrice(originalPriceText);
+    const availText = cleanText(fragDoc.querySelector('#availability')?.textContent || '');
+    const available = availText ? !/currently unavailable|out of stock/i.test(availText) : true;
+
+    return {
+      price,
+      original_price: originalPrice,
+      available,
+      images: [],
+    };
+  }
+
+  function extractPriceFromAodPayload(rawText) {
+    if (!rawText) return { price: null, noOffer: true, snippet: 'Empty response body' };
+    if (/validateCaptcha|Type the characters you see in this image/i.test(rawText)) {
+      return { price: null, blocked: true };
+    }
+
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawText, 'text/html');
+
+    const selectors = [
+      '#aod-pinned-offer .a-price .a-offscreen',
+      '#aod-price-0 .a-offscreen',
+      '#aod-pinned-offer .a-offscreen',
+      '#aod-offer-list #aod-offer .a-price .a-offscreen',
+      '#aod-price-1 .a-offscreen',
+      '.aod-offer-price .a-offscreen',
+      '.a-price.priceToPay .a-offscreen',
+      '.a-price .a-offscreen',
+    ];
+
+    let price = null;
+    for (const sel of selectors) {
+      const txt = doc.querySelector(sel)?.textContent;
+      const parsed = parsePrice(txt);
+      if (parsed != null && parsed > 0) {
+        price = parsed;
+        break;
+      }
+    }
+
+    if (price == null) {
+      const whole = cleanText(
+        doc.querySelector('#aod-pinned-offer .a-price-whole, #aod-offer-list .a-price-whole, .a-price-whole')?.textContent
+      ).replace(/[^\d]/g, '');
+      const frac = cleanText(
+        doc.querySelector('#aod-pinned-offer .a-price-fraction, #aod-offer-list .a-price-fraction, .a-price-fraction')?.textContent
+      ).replace(/[^\d]/g, '');
+      if (whole) {
+        const combined = Number(`${whole}.${frac || '00'}`);
+        if (Number.isFinite(combined) && combined > 0) price = combined;
+      }
+    }
+
+    if (price == null) {
+      const textSnippet = cleanText(doc.body?.textContent || rawText).slice(0, 180);
+      return { price: null, noOffer: true, snippet: textSnippet };
+    }
+
+    const origText = doc.querySelector('#aod-pinned-offer [data-a-strike="true"] .a-offscreen, .basisPrice .a-offscreen')?.textContent || '';
+    return {
+      price,
+      original_price: parsePrice(origText),
+      available: true,
+      images: [],
+    };
+  }
+
   globalNS.amazon = {
     name: 'amazon',
     label: 'Amazon',
@@ -512,6 +673,9 @@
     findProductCards,
     extractProduct,
     extractPriceOnly,
+    getTwisterContext,
+    extractPriceFromAjaxPayload,
+    extractPriceFromAodPayload,
   };
 })();
 

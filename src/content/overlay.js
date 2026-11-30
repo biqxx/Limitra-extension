@@ -274,20 +274,30 @@
         let fetchedCount = 0;
         let blockedCount = 0;
         let redirectedCount = 0;
+        let ajaxHits = 0;
+        let dpFallbacks = 0;
+        let noOfferCount = 0;
+        let httpErrorCount = 0;
+        let sampleError = null;
+        let totalBytes = 0;
+        let firstBlockAt = null;
+        let requestsDone = 0;
+        const startedAt = performance.now();
         const maxFetch =
-          Number.isFinite(Number(msg.maxFetch)) && Number(msg.maxFetch) > 0
+          msg.maxFetch != null && Number.isFinite(Number(msg.maxFetch)) && Number(msg.maxFetch) > 0
             ? Number(msg.maxFetch)
             : updated.length;
         const isAuto = Boolean(msg.auto);
         const isAmazon = adapter.name === 'amazon';
         const isEbay = adapter.name === 'ebay';
+        const isWalmart = adapter.name === 'walmart';
         const externalItemId =
           msg.externalProductId ||
           (isEbay && typeof adapter.extractItemId === 'function'
             ? adapter.extractItemId(window.location.href)
             : null);
 
-        if (!isAmazon && !isEbay) {
+        if (!isAmazon && !isEbay && !isWalmart) {
           sendResponse({ ok: false, error: `Unsupported adapter: ${adapter.name}` });
           return;
         }
@@ -302,6 +312,7 @@
           if (v.price != null && Number(v.price) > 0 && !v.needs_price_fetch) continue;
           if (!v.id) continue;
           if (isEbay && !/^\d{6,18}$/.test(String(v.id))) continue;
+          if (isWalmart && !/^\d{5,15}$/.test(String(v.id))) continue;
           pendingIndices.push(i);
         }
 
@@ -330,24 +341,85 @@
           targetIndices = pendingIndices.slice(0, maxFetch);
         }
 
+        const recordBlock = (reason) => {
+          blockedCount += 1;
+          if (firstBlockAt == null) firstBlockAt = requestsDone;
+          if (!sampleError && reason) sampleError = reason;
+        };
+
         const fetchSingleVariant = async (idx) => {
           const v = updated[idx];
-          const url = isAmazon
-            ? `${window.location.origin}/dp/${encodeURIComponent(v.id)}?th=1&psc=1`
-            : `${window.location.origin}/itm/${encodeURIComponent(externalItemId)}?var=${encodeURIComponent(v.id)}`;
+          let extracted = null;
 
-          const res = await fetch(url, { credentials: 'include' });
-          if (!res.ok) return;
-          const html = await res.text();
-          const parser = new DOMParser();
-          const doc = parser.parseFromString(html, 'text/html');
-          const extracted =
-            typeof adapter.extractPriceOnly === 'function'
-              ? adapter.extractPriceOnly(doc, url, v.currency || msg.currency || null)
-              : adapter.extractProduct(doc, url);
+          // Amazon (TEST BRANCH): ONLY call lightweight aodAjaxMain endpoint — NO full /dp/ fallback
+          if (isAmazon) {
+            const aodUrl = `${window.location.origin}/gp/product/ajax/ref=dp_aod_ALL_mbc?asin=${encodeURIComponent(v.id)}&pc=dp&experienceId=aodAjaxMain`;
+            requestsDone += 1;
+            const aodRes = await fetch(aodUrl, {
+              credentials: 'include',
+              headers: {
+                Accept: 'text/html, */*; q=0.01',
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+            });
+            if (aodRes.status === 429 || aodRes.status === 503) {
+              recordBlock(`HTTP ${aodRes.status} on ${v.id}`);
+              return;
+            }
+            if (!aodRes.ok) {
+              httpErrorCount += 1;
+              if (!sampleError) sampleError = `HTTP ${aodRes.status} on ${v.id}`;
+              return;
+            }
+            const aodText = await aodRes.text();
+            totalBytes += aodText.length;
+            extracted =
+              typeof adapter.extractPriceFromAodPayload === 'function'
+                ? adapter.extractPriceFromAodPayload(aodText)
+                : { price: null, noOffer: true, snippet: 'Missing extractPriceFromAodPayload' };
+
+            if (extracted?.blocked) {
+              recordBlock(`CAPTCHA on ${v.id}`);
+              return;
+            }
+            if (extracted?.price != null && Number(extracted.price) > 0) {
+              ajaxHits += 1;
+            } else {
+              noOfferCount += 1;
+              if (!sampleError) {
+                sampleError = `No price in aodAjaxMain for ${v.id} (${aodText.length}B): ${extracted?.snippet || 'no matching selector'}`;
+              }
+              return;
+            }
+          } else {
+            // eBay / Walmart unchanged
+            const url = isWalmart
+              ? `${window.location.origin}/ip/${encodeURIComponent(v.id)}`
+              : `${window.location.origin}/itm/${encodeURIComponent(externalItemId)}?var=${encodeURIComponent(v.id)}`;
+
+            requestsDone += 1;
+            const res = await fetch(url, { credentials: 'include' });
+            if (res.status === 429 || res.status === 503) {
+              recordBlock(`HTTP ${res.status} on ${v.id}`);
+              return;
+            }
+            if (!res.ok) {
+              httpErrorCount += 1;
+              if (!sampleError) sampleError = `HTTP ${res.status} on ${v.id}`;
+              return;
+            }
+            const html = await res.text();
+            totalBytes += html.length;
+            const parser = new DOMParser();
+            const doc = parser.parseFromString(html, 'text/html');
+            extracted =
+              typeof adapter.extractPriceOnly === 'function'
+                ? adapter.extractPriceOnly(doc, url, v.currency || msg.currency || null)
+                : adapter.extractProduct(doc, url);
+          }
 
           if (extracted?.blocked) {
-            blockedCount += 1;
+            recordBlock(`Blocked on ${v.id}`);
             return;
           }
           if (extracted?.redirected) {
@@ -398,6 +470,7 @@
           }
         }
 
+        const elapsedSec = Math.max(0.01, (performance.now() - startedAt) / 1000);
         const remainingCount = updated.filter((v) => v?.needs_price_fetch).length;
         sendResponse({
           ok: true,
@@ -406,7 +479,18 @@
           remainingCount,
           blockedCount,
           redirectedCount,
-          attemptedCount: targetIndices.length,
+          noOfferCount,
+          httpErrorCount,
+          sampleError,
+          attemptedCount: completed,
+          totalPending: targetIndices.length,
+          ajaxHits,
+          dpFallbacks,
+          totalKB: Math.round(totalBytes / 1024),
+          avgKB: requestsDone > 0 ? Number((totalBytes / 1024 / requestsDone).toFixed(1)) : 0,
+          elapsedSec: Number(elapsedSec.toFixed(1)),
+          reqPerSec: Number((requestsDone / elapsedSec).toFixed(2)),
+          firstBlockAt,
         });
       })();
       return true;

@@ -298,7 +298,7 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
   const source = String(item?.source || '').toLowerCase();
   if (
     !item ||
-    (source !== 'amazon' && source !== 'ebay') ||
+    (source !== 'amazon' && source !== 'ebay' && source !== 'walmart') ||
     item.auto_price_fetched ||
     !Array.isArray(item.variants) ||
     !item.variants.some((v) => v?.needs_price_fetch)
@@ -318,7 +318,9 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
               'https://*.amazon.de/*',
               'https://*.amazon.fr/*',
             ]
-          : ['https://*.ebay.com/*', 'https://*.ebay.co.uk/*', 'https://*.ebay.ca/*', 'https://*.ebay.de/*'];
+          : source === 'walmart'
+            ? ['https://*.walmart.com/*']
+            : ['https://*.ebay.com/*', 'https://*.ebay.co.uk/*', 'https://*.ebay.ca/*', 'https://*.ebay.de/*'];
 
       const tabs = await chrome.tabs.query({ url: urlPatterns });
       const extId = String(item.external_product_id || '').toUpperCase();
@@ -347,7 +349,7 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
         externalProductId: item.external_product_id,
         currency: item.currency || 'USD',
         variants: item.variants,
-        maxFetch: 15,
+        maxFetch: null,
         auto: true,
       })
       .catch((err) => {
@@ -356,7 +358,7 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
       });
 
     const timeoutToken = Symbol('timeout');
-    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(timeoutToken), 60000));
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(timeoutToken), 300000));
     const res = await Promise.race([fetchPromise, timeoutPromise]);
 
     if (res === timeoutToken) {
@@ -366,7 +368,7 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
       await appendLog(
         'warn',
         'variant-prices',
-        `Auto-fetch timed out after 60s on ${source}; continuing AI review with any partial prices already saved.`,
+        `Auto-fetch timed out after 300s on ${source}; continuing AI review with partial prices already saved.`,
         { queueId: itemId }
       );
       return freshItem ? { ...item, variants: freshItem.variants || item.variants, auto_price_fetched: true } : item;
@@ -399,11 +401,33 @@ async function autoFetchVariantPrices(itemId, item, preferredTabId = null) {
         };
         await chrome.storage.local.set({ reviewQueue: freshQueue });
       }
+      const modeSummary =
+        source === 'amazon'
+          ? ` · ${res.ajaxHits ?? 0} aodAjaxMain / ${res.dpFallbacks ?? 0} full-page`
+          : '';
+      const perfSummary =
+        res.elapsedSec != null
+          ? ` in ${res.elapsedSec}s (${res.reqPerSec ?? 0} req/s · ${res.totalKB ?? 0} KB total, ${res.avgKB ?? 0} KB/req${modeSummary})`
+          : '';
+      const errParts = [];
+      if (res.noOfferCount) errParts.push(`${res.noOfferCount} no-offer`);
+      if (res.httpErrorCount) errParts.push(`${res.httpErrorCount} HTTP error(s)`);
+      if (res.blockedCount) {
+        errParts.push(`${res.blockedCount} blocked${res.firstBlockAt != null ? ` (first at req #${res.firstBlockAt})` : ''}`);
+      }
+      if (res.redirectedCount) errParts.push(`${res.redirectedCount} redirected`);
+      const errSummary = errParts.length ? ` · ${errParts.join(' · ')}` : '';
+      const logLevel =
+        res.fetchedCount === 0 && (res.attemptedCount ?? 0) > 0
+          ? 'error'
+          : res.blockedCount || res.httpErrorCount
+            ? 'warn'
+            : 'info';
       await appendLog(
-        'info',
+        logLevel,
         'variant-prices',
-        `Auto-fetched ${res.fetchedCount ?? 0}/${res.attemptedCount ?? 0} ${source} variation price(s)${res.remainingCount ? ` (${res.remainingCount} remaining)` : ''}${res.blockedCount ? ` · ${res.blockedCount} blocked` : ''}${res.redirectedCount ? ` · ${res.redirectedCount} redirected` : ''}.`,
-        { queueId: itemId }
+        `Auto-fetched ${res.fetchedCount ?? 0}/${res.totalPending ?? res.attemptedCount ?? 0} ${source} variation price(s)${perfSummary}${res.remainingCount ? ` · ${res.remainingCount} remaining` : ''}${errSummary}.`,
+        res.sampleError ? { queueId: itemId, sampleError: res.sampleError } : { queueId: itemId }
       );
       return updatedItem;
     }
