@@ -14,6 +14,7 @@
       </div>
       <div class="tabs">
         <button class="tab-btn active" data-tab="queue">Review <span id="queue-badge">0</span></button>
+        <button id="tab-btn-procurement" class="tab-btn hidden" data-tab="procurement">Buy <span id="procurement-badge">0</span></button>
         <button class="tab-btn" data-tab="history">Published</button>
         <button class="tab-btn" data-tab="logs">Logs <span id="logs-badge">0</span></button>
         <button class="tab-btn" data-tab="settings">Account</button>
@@ -39,6 +40,21 @@
         <p id="bulk-status" class="muted" style="margin-bottom: 8px"></p>
         <div id="queue-list" class="stack"></div>
         <div id="editor-view" class="hidden"></div>
+      </section>
+
+      <section id="tab-procurement" class="tab-panel">
+        <div class="toolbar" style="flex-wrap: wrap; align-items: center">
+          <button id="btn-proc-to-buy" class="btn btn-primary" data-proc-state="to_buy">To Buy (<span id="proc-to-buy-count">0</span>)</button>
+          <button id="btn-proc-bought" class="btn btn-secondary" data-proc-state="bought">Bought (<span id="proc-bought-count">0</span>)</button>
+          <button id="btn-proc-refresh" class="btn btn-secondary" style="margin-left: auto">Refresh</button>
+        </div>
+        <div style="margin-bottom: 10px">
+          <input id="proc-search" type="search" placeholder="Filter by order #, product, variation, or supplier ID…" />
+        </div>
+        <p id="proc-status" class="muted" style="margin-bottom: 8px"></p>
+        <div id="proc-run-banner" class="hidden" style="margin-bottom: 10px"></div>
+        <div id="proc-mark-box" class="card stack hidden" style="margin-bottom: 10px"></div>
+        <div id="proc-suppliers" class="stack"></div>
       </section>
 
       <section id="tab-history" class="tab-panel">
@@ -74,7 +90,7 @@
         <button id="btn-logout" class="btn btn-danger hidden">Sign Out</button>
 
         <form id="proxy-form" class="card stack" style="margin-top: 12px">
-          <h2>Target Site Proxy (Amazon / eBay / Walmart)</h2>
+          <h2>Target Site Proxy (Amazon / eBay / Walmart / Macy's)</h2>
           <p class="muted" id="proxy-status">Direct connection (no proxy)</p>
           <label style="flex-direction: row; align-items: center; gap: 8px">
             <input id="proxy-enabled" type="checkbox" style="width: auto" />
@@ -113,7 +129,7 @@
       </section>
     </main>
 
-    <script src="app.js"></script>
+    <script type="module" src="app.js"></script>
   </body>
 </html>
 

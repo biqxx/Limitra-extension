@@ -536,6 +536,34 @@
       return true;
     }
 
+    if (msg?.type === 'LIMITRA_CONFIRM_AMAZON_BATCH_CART') {
+      (async () => {
+        try {
+          const actions = window.LimitraCartActions;
+          if (!actions) throw new Error('Cart actions module not loaded.');
+          const res = await actions.confirmAmazonBatchCart(msg.items || []);
+          sendResponse(res);
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || 'Amazon batch cart confirm failed.' });
+        }
+      })();
+      return true;
+    }
+
+    if (msg?.type === 'LIMITRA_PROCUREMENT_ADD_ITEM') {
+      (async () => {
+        try {
+          const actions = window.LimitraCartActions;
+          if (!actions) throw new Error('Cart actions module not loaded.');
+          const res = await actions.addItemToCart(adapter.name, msg.item);
+          sendResponse(res);
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || 'Failed to add item to supplier cart.' });
+        }
+      })();
+      return true;
+    }
+
     if (msg?.type === 'LIMITRA_QUEUE_UPDATED') {
       refreshQueuedState();
     }

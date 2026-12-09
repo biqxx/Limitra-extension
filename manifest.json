@@ -2,10 +2,12 @@
   "manifest_version": 3,
   "name": "Limitra Product Sourcer",
   "version": "1.0.0",
-  "description": "Add products, full pricing details, and variations from Amazon, eBay, Walmart, and more into Limitra AI Review & Storefront.",
+  "description": "Add products, full pricing details, and variations from Amazon, eBay, Walmart, and Macy's into Limitra AI Review & Storefront.",
   "permissions": [
     "storage",
     "activeTab",
+    "tabs",
+    "alarms",
     "scripting",
     "sidePanel",
     "proxy",
@@ -20,7 +22,9 @@
     "https://*.ebay.com/*",
     "https://*.ebay.co.uk/*",
     "https://*.walmart.com/*",
+    "https://*.macys.com/*",
     "https://api.limitra.com.ng/*",
+    "http://3.216.237.224/*",
     "http://localhost:*/*",
     "http://127.0.0.1:*/*"
   ],
@@ -43,14 +47,17 @@
         "https://*.amazon.de/*",
         "https://*.ebay.com/*",
         "https://*.ebay.co.uk/*",
-        "https://*.walmart.com/*"
+        "https://*.walmart.com/*",
+        "https://*.macys.com/*"
       ],
       "js": [
         "src/adapters/utils.js",
         "src/adapters/amazon.js",
         "src/adapters/ebay.js",
         "src/adapters/walmart.js",
+        "src/adapters/macys.js",
         "src/adapters/registry.js",
+        "src/procurement/cart-actions.js",
         "src/content/overlay.js"
       ],
       "run_at": "document_idle"

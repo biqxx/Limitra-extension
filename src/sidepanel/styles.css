@@ -111,3 +111,44 @@ textarea { min-height: 78px; resize: vertical; }
   font-size: 12px;
 }
 
+.badge-warn { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+.badge-info { background: rgba(56, 189, 248, 0.22); color: #38bdf8; }
+
+.proc-supplier-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.proc-item-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.proc-item-row img {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #0f172a;
+  flex-shrink: 0;
+}
+.opt-chip {
+  display: inline-block;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid var(--border);
+}
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+

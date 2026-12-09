@@ -8,6 +8,8 @@
     parseJsonSafe,
     extractBalancedJson,
     extractJsonLdProducts,
+    extractWeightFields,
+    labeledWeightSpecs,
   } = globalNS.utils;
 
   function extractItemId(url) {
@@ -732,14 +734,37 @@
 
     const specs = [];
     let brand = null;
-    doc.querySelectorAll('.ux-labels-values--features .ux-labels-values__labels-content, .ux-layout-section--features dl').forEach((row) => {
-      const name = cleanText(row.querySelector('.ux-labels-values__labels, dt')?.textContent).replace(/:$/, '');
-      const value = cleanText(row.querySelector('.ux-labels-values__values, dd')?.textContent);
-      if (name && value) {
-        if (/^brand$/i.test(name) && !brand) brand = value;
+    const addSpec = (label, detail) => {
+      const name = cleanText(label?.textContent).replace(/:$/, '');
+      const value = cleanText(detail?.textContent);
+      if (!name || !value) return;
+      if (/^brand$/i.test(name) && !brand) brand = value;
+      if (!specs.some((spec) => spec.name === name && spec.value === value)) {
         specs.push({ name, value });
       }
+    };
+    doc.querySelectorAll('.ux-labels-values').forEach((row) => {
+      const label = row.querySelector('.ux-labels-values__labels-content, .ux-labels-values__labels');
+      const detail = row.querySelector('.ux-labels-values__values-content, .ux-labels-values__values');
+      addSpec(label, detail);
     });
+    doc.querySelectorAll('.ux-layout-section--features dt, #itemSpecifics dt').forEach((label) => {
+      const detail = label.nextElementSibling;
+      if (detail?.matches('dd')) addSpec(label, detail);
+    });
+    doc.querySelectorAll('.itemAttr tr').forEach((row) => {
+      const cells = Array.from(row.cells || row.querySelectorAll('th, td'));
+      cells.forEach((label, index) => {
+        if (label.matches('th, .col-label, .attrLabels')) addSpec(label, cells[index + 1]);
+      });
+    });
+
+    const condition = cleanText(
+      doc.querySelector('.x-item-condition-text .ux-textspans, #vi-itm-cond')?.textContent
+      || specs.find((spec) => /^condition$/i.test(spec.name))?.value
+    ).split(/:\s|\s+Read more\b/i)[0].trim();
+    const productSpecs = specs.filter((spec) => !/^condition$/i.test(spec.name));
+    if (condition) productSpecs.unshift({ name: 'Condition', value: condition.slice(0, 100) });
 
     const imageCandidates = [];
     doc.querySelectorAll('.ux-image-carousel-item img, #icImg').forEach((img) => {
@@ -775,12 +800,12 @@
       brand,
       description,
       bullet_points: [],
-      specifications: specs.slice(0, 12),
+      specifications: productSpecs.slice(0, 12),
       price: resolvedPrice,
       original_price: originalPrice,
       currency,
       shipping_price: shippingPrice,
-      weight_lb: null,
+      ...extractWeightFields([...specs, ...labeledWeightSpecs(description)], pageUrl, extractJsonLdProducts(doc).find((entry) => entry.weight)?.weight),
       available: !/this listing was ended|out of stock/i.test(
         doc.querySelector('.x-status-message, #vi-statusmessage-panel')?.textContent || ''
       ),

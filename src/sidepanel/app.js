@@ -1,6 +1,25 @@
+import { resolveShippingWeight, reportedWeight } from '../shipping-weight.js';
+
 let categories = [];
 let activeQueueId = null;
 const selectedQueueIds = new Set();
+
+// Procurement state (strictly gated by procurement.purchase)
+let procurementAuthorized = false;
+let procurementState = 'to_buy'; // 'to_buy' | 'bought'
+let procurementSearch = '';
+const selectedProcurementItemIds = new Set();
+const collapsedSupplierGroups = new Set();
+let activeMarkDialog = null; // { groupKey, supplier, supplierLabel, orderItemIds }
+let procurementInitialFetchDone = false;
+
+function hasProcurementPermission(user) {
+  const perms = Array.isArray(user?.permissions) ? user.permissions : [];
+  return perms.some((p) => {
+    const name = typeof p === 'string' ? p : p?.name || p?.key || p?.slug || '';
+    return name === '*' || name === 'procurement.purchase';
+  });
+}
 
 function $(id) {
   return document.getElementById(id);
@@ -15,12 +34,16 @@ function escapeHtml(val) {
 }
 
 function switchTab(tabName) {
+  if (tabName === 'procurement' && !procurementAuthorized) return;
   document.querySelectorAll('.tab-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.tab === tabName);
   });
   document.querySelectorAll('.tab-panel').forEach((p) => {
     p.classList.toggle('active', p.id === `tab-${tabName}`);
   });
+  if (tabName === 'procurement' && procurementAuthorized) {
+    refreshProcurementQueue(false).catch(() => {});
+  }
 }
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -52,6 +75,8 @@ async function loadState() {
     'proxyConfig',
     'variantFetchProgress',
     'errorLogs',
+    'procurementQueue',
+    'procurementCartRun',
   ]);
 
   const proxy = state.proxyConfig || {};
@@ -93,6 +118,26 @@ async function loadState() {
     $('btn-logout').classList.add('hidden');
   }
 
+  const isSignedIn = Boolean(state.token && (!tokenExpired || hasAutoRenew));
+  procurementAuthorized = Boolean(isSignedIn && hasProcurementPermission(user));
+  const procTabBtn = $('tab-btn-procurement');
+  if (procTabBtn) {
+    procTabBtn.classList.toggle('hidden', !procurementAuthorized);
+  }
+  if (!procurementAuthorized) {
+    activeMarkDialog = null;
+    procurementInitialFetchDone = false;
+    if ($('tab-procurement')?.classList.contains('active')) {
+      switchTab('queue');
+    }
+  } else {
+    renderProcurement(state.procurementQueue || null, state.procurementCartRun || null);
+    if (!procurementInitialFetchDone) {
+      procurementInitialFetchDone = true;
+      refreshProcurementQueue(false).catch(() => {});
+    }
+  }
+
   const queue = Array.isArray(state.reviewQueue) ? state.reviewQueue : [];
   $('queue-badge').textContent = String(queue.length);
 
@@ -123,7 +168,7 @@ function renderQueue(queue) {
     selectedQueueIds.clear();
     bulkBar?.classList.add('hidden');
     container.innerHTML =
-      '<div class="card"><p class="muted">No products in review yet. Click the Limitra cart icon on Amazon, eBay, or Walmart products, or click "Add All on Page".</p></div>';
+      '<div class="card"><p class="muted">No products in review yet. Click the Limitra cart icon on Amazon, eBay, Walmart, or Macy\'s products, or click "Add All on Page".</p></div>';
     return;
   }
 
@@ -151,6 +196,19 @@ function renderQueue(queue) {
       const varCount = Array.isArray(item.variants) ? item.variants.length : 0;
       const checked = selectedQueueIds.has(item.queue_id) ? 'checked' : '';
 
+      const statusLabel =
+        item.review_status === 'reviewing'
+          ? item.review_stage === 'fetching_variants'
+            ? 'fetching variants…'
+            : 'reviewing…'
+          : item.review_status || 'pending';
+      const retryLabel =
+        item.review_status === 'reviewing'
+          ? 'Restart AI'
+          : item.review_status === 'ready'
+            ? 'Re-run AI'
+            : 'Retry AI';
+
       return `
         <div class="card queue-item" data-qid="${escapeHtml(item.queue_id)}">
           <input type="checkbox" class="queue-chk" data-chk-qid="${escapeHtml(item.queue_id)}" ${checked} style="width:auto;margin-top:4px" />
@@ -159,9 +217,9 @@ function renderQueue(queue) {
             <h3>${escapeHtml(item.reviewed_name || item.title)}</h3>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
               <span class="badge">${escapeHtml(item.source)}</span>
-              <span class="badge ${statusClass}">${escapeHtml(item.review_status || 'pending')}</span>
+              <span class="badge ${statusClass}">${escapeHtml(statusLabel)}</span>
               <span class="muted">${escapeHtml(ngn)} · ${varCount} variants</span>
-              ${(item.review_status === 'error' || item.review_status === 'pending') ? `<button class="btn btn-secondary btn-retry-ai" data-retry-qid="${escapeHtml(item.queue_id)}" style="padding:2px 8px;font-size:11px">Retry AI</button>` : ''}
+              <button class="btn btn-secondary btn-retry-ai" data-retry-qid="${escapeHtml(item.queue_id)}" style="padding:2px 8px;font-size:11px">${retryLabel}</button>
             </div>
             ${item.review_error ? `<div class="muted" style="color:#f87171;margin-top:4px">${escapeHtml(item.review_error)}</div>` : ''}
           </div>
@@ -186,9 +244,12 @@ function renderQueue(queue) {
       e.stopPropagation();
       const qid = btn.getAttribute('data-retry-qid');
       btn.disabled = true;
-      btn.textContent = 'Retrying…';
-      await chrome.runtime.sendMessage({ type: 'LIMITRA_RUN_REVIEW', queueId: qid });
-      loadState();
+      btn.textContent = 'Running…';
+      try {
+        await chrome.runtime.sendMessage({ type: 'LIMITRA_RUN_REVIEW', queueId: qid, forceRestart: true });
+      } finally {
+        loadState();
+      }
     });
   });
 
@@ -211,6 +272,17 @@ function closeEditor() {
   activeQueueId = null;
   $('editor-view').classList.add('hidden');
   $('queue-list').classList.remove('hidden');
+  loadState();
+}
+
+function importSpecifications(item) {
+  const original = item.specifications || [];
+  const reviewed = item.reviewed_specifications || original;
+  if (!['amazon', 'ebay'].includes(item.source)) return reviewed;
+  const isCondition = (spec) => /^condition$/i.test(spec?.name?.trim());
+  const value = original.find(isCondition)?.value?.split(/:\s|\s+Read more\b/i)[0].trim().slice(0, 100);
+  const otherSpecs = reviewed.filter((spec) => !isCondition(spec));
+  return value ? [{ name: 'Condition', value }, ...otherSpecs] : otherSpecs;
 }
 
 function renderEditor(item) {
@@ -250,13 +322,33 @@ function renderEditor(item) {
     .join('');
 
   const isReviewing = item.review_status === 'reviewing';
+  const reviewStageText =
+    item.review_stage === 'fetching_variants'
+      ? 'Fetching live variation prices from supplier tab…'
+      : 'Running Limitra AI enhancement & NGN pricing…';
+  const shippingWeight = resolveShippingWeight(item);
+  const originalWeight = shippingWeight.weight_lb;
+  const condition = importSpecifications(item).find((spec) => spec.name === 'Condition')?.value;
+  const readWeight = () => {
+    const value = Number($('ed-weight').value);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  const weightPayload = () => {
+    const weight = readWeight();
+    return {
+      weight_lb: weight,
+      weight_source: weight == null ? null : weight === originalWeight ? shippingWeight.weight_source : 'Manual confirmation',
+      item_weight_lb: item.item_weight_lb ?? null,
+      reported_weight_lb: reportedWeight(item),
+    };
+  };
 
   view.innerHTML = `
     <div class="stack">
       <div style="display:flex;justify-content:space-between;align-items:center">
         <button id="ed-back" class="btn btn-secondary">← Back</button>
         <div style="display:flex;gap:6px">
-          <button id="ed-ai" class="btn btn-secondary" ${isReviewing ? 'disabled' : ''}>${isReviewing ? 'Running AI + Quote…' : 'Re-run AI + Quote'}</button>
+          <button id="ed-ai" class="btn btn-secondary">${isReviewing ? 'Cancel & Re-run AI' : 'Re-run AI + Quote'}</button>
           <button id="ed-remove" class="btn btn-danger">Remove</button>
         </div>
       </div>
@@ -270,6 +362,7 @@ function renderEditor(item) {
         <label>Brand
           <input id="ed-brand" value="${escapeHtml(item.reviewed_brand || item.brand || '')}" />
         </label>
+        ${condition ? `<div class="muted"><strong>Condition</strong> ${escapeHtml(condition)}</div>` : ''}
         <label>Category
           <select id="ed-cat"><option value="">Select category…</option>${catOptions}</select>
         </label>
@@ -287,7 +380,16 @@ function renderEditor(item) {
             <input id="ed-stock" type="number" min="0" value="${item.default_stock ?? 10}" />
           </label>
         </div>
-        <div class="muted">
+        <label>Shipping weight (lb)
+          <input id="ed-weight" type="number" min="0.000001" step="any" value="${originalWeight ?? ''}" placeholder="Enter weight" />
+        </label>
+        <div class="muted" id="ed-weight-note">
+          ${originalWeight != null ? `Source: ${escapeHtml(shippingWeight.weight_source)}.` : 'A weight is required for cargo pricing and publishing.'}
+          ${item.item_weight_lb != null ? ` Item weight: ${escapeHtml(item.item_weight_lb)} lb.` : ''}
+          ${reportedWeight(item) != null ? ` Unclassified weight: ${escapeHtml(reportedWeight(item))} lb.` : ''}
+          ${(item.variants || []).length > 1 ? ' Verify this weight applies to every imported variant.' : ''}
+        </div>
+        <div class="muted" id="ed-price-quote">
           Calculated Limitra Price: <strong>${item.quote?.proposed_price_ngn ? `₦${Number(item.quote.proposed_price_ngn).toLocaleString()}` : 'Run AI + Quote to calculate'}</strong>
         </div>
       </div>
@@ -304,11 +406,14 @@ function renderEditor(item) {
         <button id="ed-publish" class="btn btn-success" style="flex:1" ${isReviewing ? 'disabled' : ''}>Add Officially to Limitra</button>
         <button id="ed-draft" class="btn btn-secondary" ${isReviewing ? 'disabled' : ''}>Save Draft</button>
       </div>
-      <p id="ed-status" class="muted">${isReviewing ? 'Running Limitra AI enhancement & NGN pricing…' : (item.review_error ? escapeHtml(item.review_error) : '')}</p>
+      <p id="ed-status" class="muted">${isReviewing ? reviewStageText : (item.review_error ? escapeHtml(item.review_error) : '')}</p>
     </div>
   `;
 
   $('ed-back').addEventListener('click', closeEditor);
+  $('ed-weight').addEventListener('input', () => {
+    $('ed-price-quote').hidden = readWeight() !== originalWeight;
+  });
 
   $('ed-cat').addEventListener('change', () => {
     const chosen = categories.find((c) => Number(c.id) === Number($('ed-cat').value));
@@ -329,6 +434,7 @@ function renderEditor(item) {
       const idx = reviewQueue.findIndex((i) => i.queue_id === item.queue_id);
       if (idx !== -1) {
         reviewQueue[idx].price = Number($('ed-price').value) || reviewQueue[idx].price;
+        Object.assign(reviewQueue[idx], weightPayload());
         if (Array.isArray(reviewQueue[idx].variants)) {
           document.querySelectorAll('.var-price').forEach((inp) => {
             const vIdx = Number(inp.dataset.idx);
@@ -340,10 +446,12 @@ function renderEditor(item) {
         }
         await chrome.storage.local.set({ reviewQueue });
       }
-      const res = await chrome.runtime.sendMessage({ type: 'LIMITRA_RUN_REVIEW', queueId: item.queue_id });
+      const res = await chrome.runtime.sendMessage({ type: 'LIMITRA_RUN_REVIEW', queueId: item.queue_id, forceRestart: true });
       await loadState();
       if ($('ed-status') && res?.item?.review_status === 'ready') {
-        $('ed-status').textContent = 'AI enhancement & NGN quote updated.';
+        $('ed-status').textContent = res.item.quote?.missing_inputs?.includes('weight_lb')
+          ? 'Enter a shipping weight to calculate the NGN quote.'
+          : 'AI enhancement & NGN quote updated.';
       }
     } catch (err) {
       if ($('ed-status')) $('ed-status').textContent = err?.message || 'AI review failed.';
@@ -443,6 +551,12 @@ function renderEditor(item) {
       return;
     }
 
+    if (publish && readWeight() == null) {
+      $('ed-status').textContent = 'Enter a shipping weight before publishing.';
+      $('ed-weight').focus();
+      return;
+    }
+
     const defaultProductPrice = Number($('ed-price').value) || item.price;
     const keptVariants = [];
     document.querySelectorAll('.var-keep').forEach((chk) => {
@@ -476,12 +590,12 @@ function renderEditor(item) {
         seo_meta: item.seo_meta || null,
         publish,
         stock: Number($('ed-stock').value) || 10,
-        specifications: item.reviewed_specifications || item.specifications || [],
+        specifications: importSpecifications(item),
         price: Number($('ed-price').value) || item.price,
         original_price: item.original_price || null,
         currency: item.currency || 'USD',
         shipping_price: item.shipping_price ?? null,
-        weight_lb: item.weight_lb ?? null,
+        ...weightPayload(),
         available: item.available ?? true,
         image_url: item.image_url,
         images: item.images || [],
@@ -591,7 +705,7 @@ $('btn-bulk-scan').addEventListener('click', async () => {
     }
     await loadState();
   } catch (err) {
-    $('bulk-status').textContent = err?.message || 'Open an Amazon, eBay, or Walmart search/category page first.';
+    $('bulk-status').textContent = err?.message || 'Open an Amazon, eBay, Walmart, or Macy\'s search/category page first.';
   } finally {
     chrome.storage.onChanged.removeListener(progressListener);
     btn.disabled = false;
@@ -625,7 +739,7 @@ async function runBulkImport(publish) {
 
       const categoryId = Number(item.reviewed_category_id);
       const price = Number(item.price);
-      if (!categoryId || !Number.isFinite(price) || price <= 0) {
+      if (!categoryId || !Number.isFinite(price) || price <= 0 || (publish && resolveShippingWeight(item).weight_lb == null)) {
         skipped += 1;
         continue;
       }
@@ -644,12 +758,14 @@ async function runBulkImport(publish) {
           seo_meta: item.seo_meta || null,
           publish,
           stock: Number(item.default_stock) || 10,
-          specifications: item.reviewed_specifications || item.specifications || [],
+          specifications: importSpecifications(item),
           price,
           original_price: item.original_price || null,
           currency: item.currency || 'USD',
           shipping_price: item.shipping_price ?? null,
-          weight_lb: item.weight_lb ?? null,
+          ...resolveShippingWeight(item),
+          item_weight_lb: item.item_weight_lb ?? null,
+          reported_weight_lb: reportedWeight(item),
           available: item.available ?? true,
           image_url: item.image_url,
           images: item.images || [],
@@ -669,7 +785,7 @@ async function runBulkImport(publish) {
       }
     }
 
-    $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (missing category/price or duplicate).`;
+    $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (missing category, price, or weight, or rejected by the API).`;
     await loadState();
   } finally {
     pubBtn.disabled = false;
@@ -733,14 +849,456 @@ $('login-form').addEventListener('submit', async (e) => {
   });
   $('login-msg').textContent = res?.ok ? 'Signed in!' : res?.error || 'Login failed.';
   if (res?.ok) {
+    procurementInitialFetchDone = false;
     await fetchCategories();
     loadState();
   }
 });
 
 $('btn-logout').addEventListener('click', async () => {
-  await chrome.storage.local.remove(['token', 'user', 'authCredentials', 'authExpired']);
+  procurementAuthorized = false;
+  procurementInitialFetchDone = false;
+  activeMarkDialog = null;
+  selectedProcurementItemIds.clear();
+  await chrome.storage.local.remove([
+    'token',
+    'user',
+    'authCredentials',
+    'authExpired',
+    'procurementQueue',
+    'procurementCartRun',
+  ]);
   loadState();
+});
+
+// ── Supplier Procurement ("Buy Orders") — Strictly permission-gated ────────
+
+async function refreshProcurementQueue(showLoadingText = true) {
+  if (!procurementAuthorized) return;
+  if (showLoadingText && $('proc-status')) {
+    $('proc-status').textContent = 'Refreshing supplier buy queue…';
+  }
+  const res = await chrome.runtime.sendMessage({
+    type: 'LIMITRA_PROCUREMENT_LIST',
+    purchaseState: procurementState,
+    q: procurementSearch,
+  });
+  if (!res?.ok) {
+    if (res?.status === 403) {
+      procurementAuthorized = false;
+      loadState();
+      return;
+    }
+    if ($('proc-status')) {
+      $('proc-status').textContent = res?.error || 'Failed to load procurement queue.';
+    }
+    return;
+  }
+  if ($('proc-status')) $('proc-status').textContent = '';
+  const { procurementCartRun = null } = await chrome.storage.local.get(['procurementCartRun']);
+  renderProcurement(res.data, procurementCartRun);
+}
+
+function renderCartRunBanner(cartRun) {
+  const el = $('proc-run-banner');
+  if (!el) return;
+  if (!cartRun || !Array.isArray(cartRun.items)) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+
+  const total = cartRun.items.length;
+  const added = cartRun.items.filter((i) => i.status === 'added');
+  const failed = cartRun.items.filter((i) => i.status === 'failed' || i.status === 'needs_attention');
+  const adding = cartRun.items.find((i) => i.status === 'adding');
+  const addedOrderItemIds = Array.from(
+    new Set(added.flatMap((i) => (Array.isArray(i.order_item_ids) ? i.order_item_ids : [])))
+  );
+
+  let headline = '';
+  if (cartRun.paused) {
+    headline = `Paused on ${escapeHtml(cartRun.supplierLabel)}: ${escapeHtml(cartRun.pauseReason || 'Action required in supplier tab.')}`;
+  } else if (cartRun.active) {
+    headline = `Adding ${added.length + (adding ? 1 : 0)}/${total} to ${escapeHtml(cartRun.supplierLabel)} cart${adding ? `: ${escapeHtml(adding.product_name)}` : '…'}`;
+  } else {
+    headline = `Finished ${escapeHtml(cartRun.supplierLabel)} cart run: ${added.length}/${total} added${failed.length ? ` · ${failed.length} need check` : ''}. Complete checkout in the tab, then mark items as bought.`;
+  }
+
+  const issuesHtml = failed.length
+    ? `<div class="muted" style="color:#fbbf24;margin-top:6px">${failed
+        .map((f) => `• ${escapeHtml(f.product_name)}: ${escapeHtml(f.note || 'Check manually')}`)
+        .join('<br/>')}</div>`
+    : '';
+
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="card" style="border-color:${cartRun.paused ? '#f59e0b' : cartRun.active ? '#2563eb' : '#16a34a'}">
+      <div style="font-weight:700;margin-bottom:6px">${headline}</div>
+      ${issuesHtml}
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+        ${cartRun.paused ? '<button id="btn-proc-run-resume" class="btn btn-primary btn-xs">Resume Cart Run</button>' : ''}
+        ${!cartRun.active && addedOrderItemIds.length ? `<button id="btn-proc-run-mark-added" class="btn btn-success btn-xs">Mark Added as Bought (${addedOrderItemIds.length})</button>` : ''}
+        <button id="btn-proc-run-dismiss" class="btn btn-secondary btn-xs">${cartRun.active ? 'Cancel Run' : 'Dismiss'}</button>
+      </div>
+    </div>
+  `;
+
+  $('btn-proc-run-resume')?.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'LIMITRA_PROCUREMENT_RESUME_CART_RUN' });
+    loadState();
+  });
+
+  $('btn-proc-run-dismiss')?.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'LIMITRA_PROCUREMENT_CANCEL_CART_RUN' });
+    loadState();
+  });
+
+  $('btn-proc-run-mark-added')?.addEventListener('click', () => {
+    openMarkBoughtDialog({
+      groupKey: cartRun.groupKey,
+      supplier: cartRun.supplier,
+      supplierLabel: cartRun.supplierLabel,
+      orderItemIds: addedOrderItemIds,
+    });
+  });
+}
+
+function openMarkBoughtDialog(dialog) {
+  activeMarkDialog = dialog;
+  const box = $('proc-mark-box');
+  if (!box) return;
+  if (!dialog || !dialog.orderItemIds?.length) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <strong>Mark ${dialog.orderItemIds.length} ${escapeHtml(dialog.supplierLabel)} item(s) as Bought</strong>
+      <button id="btn-mark-cancel" class="btn btn-secondary btn-xs">Cancel</button>
+    </div>
+    <label>Supplier Order Confirmation # (optional)
+      <input id="mark-ext-order-id" type="text" placeholder="e.g. 112-8941234-5521009" />
+    </label>
+    <label>Notes (optional)
+      <input id="mark-notes" type="text" placeholder="e.g. Purchased via US corporate card" />
+    </label>
+    <label style="flex-direction:row;align-items:center;gap:8px">
+      <input id="mark-advance-processing" type="checkbox" checked style="width:auto" />
+      Auto-advance fully bought orders to Processing
+    </label>
+    <button id="btn-mark-confirm" class="btn btn-success">Confirm Bought (${dialog.orderItemIds.length})</button>
+  `;
+
+  $('btn-mark-cancel').addEventListener('click', () => {
+    activeMarkDialog = null;
+    box.classList.add('hidden');
+    box.innerHTML = '';
+  });
+
+  $('btn-mark-confirm').addEventListener('click', async () => {
+    const btn = $('btn-mark-confirm');
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'LIMITRA_PROCUREMENT_MARK_BOUGHT',
+        orderItemIds: dialog.orderItemIds,
+        supplier: dialog.supplier,
+        externalSupplierOrderId: $('mark-ext-order-id').value.trim() || null,
+        notes: $('mark-notes').value.trim() || null,
+        advanceOrderToProcessing: $('mark-advance-processing').checked,
+      });
+      if (res?.ok) {
+        dialog.orderItemIds.forEach((id) => selectedProcurementItemIds.delete(Number(id)));
+        activeMarkDialog = null;
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        const advancedCount = Array.isArray(res.result?.advanced_order_ids) ? res.result.advanced_order_ids.length : 0;
+        $('proc-status').textContent = `Marked ${res.result?.purchased_count ?? dialog.orderItemIds.length} item(s) as bought${advancedCount ? ` · ${advancedCount} order(s) moved to Processing` : ''}.`;
+        await refreshProcurementQueue(false);
+      } else {
+        $('proc-status').textContent = res?.error || 'Could not mark items as bought.';
+        btn.disabled = false;
+        btn.textContent = `Confirm Bought (${dialog.orderItemIds.length})`;
+      }
+    } catch (err) {
+      $('proc-status').textContent = err?.message || 'Error saving bought status.';
+      btn.disabled = false;
+      btn.textContent = `Confirm Bought (${dialog.orderItemIds.length})`;
+    }
+  });
+}
+
+function renderProcurement(data, cartRun) {
+  if (!procurementAuthorized) return;
+
+  const summary = data?.summary || {};
+  const toBuyLines = Number(summary.total_to_buy_lines || 0);
+  const boughtLines = Number(summary.total_bought_lines || 0);
+
+  if ($('procurement-badge')) $('procurement-badge').textContent = String(toBuyLines);
+  if ($('proc-to-buy-count')) $('proc-to-buy-count').textContent = String(toBuyLines);
+  if ($('proc-bought-count')) $('proc-bought-count').textContent = String(boughtLines);
+
+  $('btn-proc-to-buy')?.classList.toggle('btn-primary', procurementState === 'to_buy');
+  $('btn-proc-to-buy')?.classList.toggle('btn-secondary', procurementState !== 'to_buy');
+  $('btn-proc-bought')?.classList.toggle('btn-primary', procurementState === 'bought');
+  $('btn-proc-bought')?.classList.toggle('btn-secondary', procurementState !== 'bought');
+
+  renderCartRunBanner(cartRun);
+
+  const container = $('proc-suppliers');
+  if (!container) return;
+
+  const groups = Array.isArray(data?.suppliers) ? data.suppliers : [];
+  if (!groups.length) {
+    container.innerHTML = `<div class="card"><p class="muted">${
+      procurementState === 'to_buy'
+        ? 'All paid Limitra orders have been bought! Nothing waiting in the supplier buy queue.'
+        : 'No purchased supplier items recorded yet.'
+    }</p></div>`;
+    return;
+  }
+
+  // Index live cart run status per order_item_id for instant row badges
+  const cartStatusByItemId = new Map();
+  if (cartRun && Array.isArray(cartRun.items)) {
+    for (const batch of cartRun.items) {
+      for (const oid of batch.order_item_ids || []) {
+        cartStatusByItemId.set(Number(oid), { status: batch.status, note: batch.note });
+      }
+    }
+  }
+
+  container.innerHTML = groups
+    .map((g) => {
+      const groupItems = Array.isArray(g.items) ? g.items : [];
+      const isUnmapped = g.supplier === 'unmapped';
+      const isCollapsed = collapsedSupplierGroups.has(g.group_key);
+      const selectedInGroup = groupItems.filter((it) => selectedProcurementItemIds.has(Number(it.order_item_id)));
+      const targetCount = selectedInGroup.length || groupItems.length;
+      const estStr = Number(g.estimated_total || 0) > 0
+        ? ` · ~${escapeHtml(g.currency || 'USD')} ${Number(g.estimated_total).toFixed(2)}`
+        : '';
+
+      const itemsHtml = isCollapsed
+        ? ''
+        : groupItems
+            .map((it) => {
+              const opts = Object.entries(it.selected_options || {})
+                .map(([k, v]) => `<span class="opt-chip">${escapeHtml(k)}: ${escapeHtml(v)}</span>`)
+                .join(' ');
+              const isChecked = selectedProcurementItemIds.has(Number(it.order_item_id)) ? 'checked' : '';
+              const cartState = cartStatusByItemId.get(Number(it.order_item_id));
+              let stateBadge = '';
+              if (it.purchased) {
+                const ref = it.supplier_order?.external_supplier_order_id
+                  ? ` · #${escapeHtml(it.supplier_order.external_supplier_order_id)}`
+                  : '';
+                stateBadge = `<span class="badge badge-ready">Bought ✓${ref}</span>`;
+              } else if (cartState?.status === 'added') {
+                stateBadge = '<span class="badge badge-ready">In Cart ✓</span>';
+              } else if (cartState?.status === 'adding') {
+                stateBadge = '<span class="badge badge-reviewing">Adding…</span>';
+              } else if (cartState?.status === 'failed' || cartState?.status === 'needs_attention') {
+                stateBadge = `<span class="badge badge-warn">${escapeHtml(cartState.note || 'Check manually')}</span>`;
+              } else if (it.resolution_status === 'fallback_product_only') {
+                stateBadge = '<span class="badge badge-warn">Verify option on page</span>';
+              }
+
+              const priceTxt =
+                it.supplier_unit_price != null
+                  ? `${escapeHtml(it.supplier_currency || 'USD')} ${Number(it.supplier_unit_price).toFixed(2)}`
+                  : `₦${Number(it.unit_price_ngn || 0).toLocaleString()}`;
+
+              return `
+                <div class="proc-item-row">
+                  ${!it.purchased ? `<input type="checkbox" class="proc-item-chk" data-item-id="${it.order_item_id}" data-group-key="${escapeHtml(g.group_key)}" ${isChecked} style="width:auto;margin-top:3px" />` : ''}
+                  <img src="${escapeHtml(it.image_url || '')}" alt="" />
+                  <div style="flex:1;min-width:0">
+                    <div style="font-weight:700;line-height:1.25">${escapeHtml(it.product_name)}</div>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap;margin:4px 0">
+                      <span class="badge badge-info">Qty ×${Number(it.quantity || 1)}</span>
+                      <span class="badge">${escapeHtml(it.order_number)}</span>
+                      <span class="muted">${priceTxt}</span>
+                      ${stateBadge}
+                    </div>
+                    ${opts ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px">${opts}</div>` : ''}
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                      <span class="muted">${escapeHtml(it.customer_name || '')}</span>
+                      ${it.supplier_url ? `<a href="${escapeHtml(it.supplier_url)}" target="_blank" rel="noopener" style="color:#60a5fa;font-size:11px;text-decoration:none">Open ↗</a>` : ''}
+                      ${!it.purchased && !isUnmapped && it.supplier_url ? `<button class="btn btn-secondary btn-xs btn-proc-add-one" data-group-key="${escapeHtml(g.group_key)}" data-supplier="${escapeHtml(g.supplier)}" data-item-id="${it.order_item_id}">+ Cart</button>` : ''}
+                      ${!it.purchased ? `<button class="btn btn-success btn-xs btn-proc-mark-one" data-group-key="${escapeHtml(g.group_key)}" data-supplier="${escapeHtml(g.supplier)}" data-label="${escapeHtml(g.supplier_label)}" data-item-id="${it.order_item_id}">Mark Bought</button>` : ''}
+                      ${it.purchased ? `<button class="btn btn-danger btn-xs btn-proc-undo-one" data-item-id="${it.order_item_id}">Undo</button>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+      return `
+        <div class="card stack" data-proc-group="${escapeHtml(g.group_key)}">
+          <div class="proc-supplier-head">
+            <div style="cursor:pointer" class="proc-group-toggle" data-toggle-group="${escapeHtml(g.group_key)}">
+              <strong>${escapeHtml(g.supplier_label)}</strong>
+              ${g.host && g.host !== 'manual' ? `<span class="muted"> · ${escapeHtml(g.host)}</span>` : ''}
+              <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;align-items:center">
+                <span class="badge badge-info">${g.lines_count} item${g.lines_count === 1 ? '' : 's'} · ${g.units_count} unit${g.units_count === 1 ? '' : 's'}</span>
+                <span class="muted">${estStr}</span>
+              </div>
+            </div>
+            ${procurementState === 'to_buy' ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${!isUnmapped ? `<button class="btn btn-primary btn-xs btn-proc-add-all" data-group-key="${escapeHtml(g.group_key)}" data-supplier="${escapeHtml(g.supplier)}" ${cartRun?.active ? 'disabled' : ''}>Add ${selectedInGroup.length ? `Selected (${targetCount})` : `All (${targetCount})`} to Cart</button>` : ''}
+                <button class="btn btn-success btn-xs btn-proc-mark-group" data-group-key="${escapeHtml(g.group_key)}" data-supplier="${escapeHtml(g.supplier)}" data-label="${escapeHtml(g.supplier_label)}">Mark Bought (${targetCount})</button>
+              </div>
+            ` : ''}
+          </div>
+          <div>${itemsHtml}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  container.querySelectorAll('.proc-group-toggle').forEach((el) => {
+    el.addEventListener('click', () => {
+      const k = el.getAttribute('data-toggle-group');
+      if (collapsedSupplierGroups.has(k)) collapsedSupplierGroups.delete(k);
+      else collapsedSupplierGroups.add(k);
+      renderProcurement(data, cartRun);
+    });
+  });
+
+  container.querySelectorAll('.proc-item-chk').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const id = Number(chk.getAttribute('data-item-id'));
+      if (chk.checked) selectedProcurementItemIds.add(id);
+      else selectedProcurementItemIds.delete(id);
+      renderProcurement(data, cartRun);
+    });
+  });
+
+  container.querySelectorAll('.btn-proc-add-all').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const groupKey = btn.getAttribute('data-group-key');
+      const supplier = btn.getAttribute('data-supplier');
+      const grp = groups.find((x) => x.group_key === groupKey);
+      const grpSelected = (grp?.items || [])
+        .map((it) => Number(it.order_item_id))
+        .filter((id) => selectedProcurementItemIds.has(id));
+      btn.disabled = true;
+      $('proc-status').textContent = `Starting ${grp?.supplier_label || supplier} bulk Add to Cart…`;
+      const res = await chrome.runtime.sendMessage({
+        type: 'LIMITRA_PROCUREMENT_ADD_TO_CART',
+        groupKey,
+        supplier,
+        orderItemIds: grpSelected.length ? grpSelected : null,
+      });
+      if (!res?.ok) {
+        $('proc-status').textContent = res?.error || 'Could not start bulk Add to Cart.';
+        btn.disabled = false;
+      } else {
+        $('proc-status').textContent = '';
+        loadState();
+      }
+    });
+  });
+
+  container.querySelectorAll('.btn-proc-add-one').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const groupKey = btn.getAttribute('data-group-key');
+      const supplier = btn.getAttribute('data-supplier');
+      const itemId = Number(btn.getAttribute('data-item-id'));
+      btn.disabled = true;
+      const res = await chrome.runtime.sendMessage({
+        type: 'LIMITRA_PROCUREMENT_ADD_TO_CART',
+        groupKey,
+        supplier,
+        orderItemIds: [itemId],
+      });
+      if (!res?.ok) {
+        $('proc-status').textContent = res?.error || 'Could not add item to cart.';
+        btn.disabled = false;
+      } else {
+        loadState();
+      }
+    });
+  });
+
+  container.querySelectorAll('.btn-proc-mark-group').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const groupKey = btn.getAttribute('data-group-key');
+      const supplier = btn.getAttribute('data-supplier');
+      const supplierLabel = btn.getAttribute('data-label');
+      const grp = groups.find((x) => x.group_key === groupKey);
+      const allIds = (grp?.items || []).map((it) => Number(it.order_item_id));
+      const chosenIds = allIds.filter((id) => selectedProcurementItemIds.has(id));
+      openMarkBoughtDialog({
+        groupKey,
+        supplier,
+        supplierLabel,
+        orderItemIds: chosenIds.length ? chosenIds : allIds,
+      });
+    });
+  });
+
+  container.querySelectorAll('.btn-proc-mark-one').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openMarkBoughtDialog({
+        groupKey: btn.getAttribute('data-group-key'),
+        supplier: btn.getAttribute('data-supplier'),
+        supplierLabel: btn.getAttribute('data-label'),
+        orderItemIds: [Number(btn.getAttribute('data-item-id'))],
+      });
+    });
+  });
+
+  container.querySelectorAll('.btn-proc-undo-one').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const itemId = Number(btn.getAttribute('data-item-id'));
+      btn.disabled = true;
+      btn.textContent = 'Reverting…';
+      const res = await chrome.runtime.sendMessage({
+        type: 'LIMITRA_PROCUREMENT_UNMARK_BOUGHT',
+        orderItemIds: [itemId],
+        purchaseState: procurementState,
+      });
+      if (res?.ok) {
+        $('proc-status').textContent = 'Reverted item back to To Buy queue.';
+        await refreshProcurementQueue(false);
+      } else {
+        $('proc-status').textContent = res?.error || 'Could not revert item.';
+        btn.disabled = false;
+        btn.textContent = 'Undo';
+      }
+    });
+  });
+}
+
+$('btn-proc-to-buy')?.addEventListener('click', () => {
+  procurementState = 'to_buy';
+  refreshProcurementQueue(true);
+});
+
+$('btn-proc-bought')?.addEventListener('click', () => {
+  procurementState = 'bought';
+  refreshProcurementQueue(true);
+});
+
+$('btn-proc-refresh')?.addEventListener('click', () => {
+  refreshProcurementQueue(true);
+});
+
+let procSearchTimer = null;
+$('proc-search')?.addEventListener('input', (e) => {
+  procurementSearch = e.target.value.trim();
+  if (procSearchTimer) clearTimeout(procSearchTimer);
+  procSearchTimer = setTimeout(() => refreshProcurementQueue(false), 300);
 });
 
 $('proxy-form').addEventListener('submit', async (e) => {
@@ -778,5 +1336,7 @@ chrome.storage.onChanged.addListener((changes) => {
   loadState();
 });
 
+chrome.runtime.sendMessage({ type: 'LIMITRA_RECONCILE_REVIEWS' }).catch(() => {});
+chrome.runtime.sendMessage({ type: 'LIMITRA_REFRESH_ME' }).catch(() => {});
 fetchCategories().then(loadState);
 

@@ -1,6 +1,6 @@
 (() => {
   const globalNS = (window.LimitraAdapters = window.LimitraAdapters || {});
-  const { cleanText, parsePrice, detectCurrency, parseWeightLb, uniqueStrings, parseJsonSafe } =
+  const { cleanText, parsePrice, detectCurrency, extractWeightFields, uniqueStrings, parseJsonSafe, extractJsonLdProducts } =
     globalNS.utils;
 
   function extractAsin(url) {
@@ -290,10 +290,11 @@
     ];
 
     for (const sel of selectors) {
-      const txt = doc.querySelector(sel)?.textContent;
+      const priceNode = doc.querySelector(sel);
+      const txt = priceNode?.textContent;
       const parsed = parsePrice(txt);
       if (parsed) {
-        return { price: parsed, currency: detectCurrency(txt, hostname) };
+        return { price: parsed, currency: detectCurrency(txt, hostname), priceNode };
       }
     }
 
@@ -329,6 +330,35 @@
     return { price: null, currency: detectCurrency('', hostname) };
   }
 
+  function extractOfferCondition(doc, priceNode, price, currency, products) {
+    const activeOffer = priceNode?.closest('#usedBuySection, #usedAccordionRow, #newAccordionRow')
+      || doc.querySelector('#desktop_buybox .a-accordion-active, #buybox .a-accordion-active');
+    const explicit = activeOffer?.querySelector('[itemprop="itemCondition"], #usedBuyBoxCondition, .offer-condition')
+      || (priceNode?.closest('[itemtype$="/Offer"]')?.querySelector('[itemprop="itemCondition"]'));
+    const parseCondition = (value) => {
+      const label = cleanText(value).replace(/^https?:\/\/schema\.org\//i, '');
+      const schema = {
+        NewCondition: 'New',
+        UsedCondition: 'Used',
+        RefurbishedCondition: 'Refurbished',
+        DamagedCondition: 'Damaged',
+      };
+      const match = label.match(/^(?:Condition:\s*)?(New|Used|Refurbished|Renewed|Collectible|Open Box|Like New|Very Good|Good|Acceptable)(?:\s*[:\u2013\u2014-]\s*(Like New|Very Good|Good|Acceptable|Open Box))?$/i);
+      return Object.hasOwn(schema, label) ? schema[label] : match ? [match[1], match[2]].filter(Boolean).join(' - ') : null;
+    };
+    const label = parseCondition(explicit?.getAttribute('content') || explicit?.getAttribute('href') || explicit?.textContent)
+      || parseCondition(activeOffer?.querySelector('.a-accordion-row-title, .a-accordion-row .a-text-bold')?.textContent);
+    if (label) return label;
+    if (activeOffer?.matches('#usedBuySection, #usedAccordionRow')) return 'Used';
+    if (activeOffer?.matches('#newAccordionRow') || priceNode?.id === 'newBuyBoxPrice') return 'New';
+
+    if (!price) return null;
+    const offers = products.flatMap((product) => [].concat(product.offers || []))
+      .filter((offer) => Number(offer?.price) === price && (!offer.priceCurrency || offer.priceCurrency === currency));
+    const conditions = new Set(offers.map((offer) => parseCondition(offer.itemCondition)));
+    return conditions.size === 1 ? [...conditions][0] : null;
+  }
+
   function extractProduct(doc = document, pageUrl = window.location.href) {
     const asin =
       extractAsin(pageUrl) ||
@@ -341,7 +371,9 @@
       doc.querySelector('#bylineInfo')?.textContent?.replace(/^(Visit the|Brand:)\s*/i, '').replace(/\s*Store$/i, '')
     );
 
-    const { price, currency } = extractAmazonPrice(doc, window.location.hostname);
+    const { price, currency, priceNode } = extractAmazonPrice(doc, window.location.hostname);
+    const structuredProducts = extractJsonLdProducts(doc);
+    const condition = extractOfferCondition(doc, priceNode, price, currency, structuredProducts);
     const originalPriceText =
       doc.querySelector('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')?.textContent ||
       doc.querySelector('.basisPrice .a-offscreen')?.textContent ||
@@ -363,22 +395,21 @@
 
     const specs = [];
     const specRows = Array.from(
-      doc.querySelectorAll('#productDetails_techSpec_section_1 tr, #productDetails_detailBullets_sections1 tr, #detailBullets_feature_div li')
+      doc.querySelectorAll('#productDetails_techSpec_section_1 tr, #productDetails_techSpec_section_2 tr, #productDetails_detailBullets_sections1 tr, #prodDetails tr, #productOverview_feature_div tr, #detailBullets_feature_div li, #detailBulletsWrapper_feature_div li, #productFactsDesktop_feature_div .product-facts-detail')
     );
-    let weightLb = null;
     for (const row of specRows) {
-      const th = row.querySelector('th, .a-text-bold');
-      const td = row.querySelector('td, span:not(.a-text-bold)');
+      const cells = row.querySelectorAll('td, .a-col-left, .a-col-right');
+      const th = row.querySelector('th, .a-text-bold') || cells[0];
+      const td = row.querySelector('th') ? cells[0] : cells[1];
       const name = cleanText(th?.textContent).replace(/[:\u200F\u200E]/g, '');
-      const value = cleanText(td?.textContent).replace(/[\u200F\u200E]/g, '');
+      const value = cleanText(td?.textContent ?? (th ? row.textContent.trim().slice(th.textContent.trim().length).replace(/^[:\s\u200F\u200E]+/, '') : '')).replace(/[\u200F\u200E]/g, '');
       if (!name || !value || name.length > 80) continue;
-      if (/weight/i.test(name) && !weightLb) {
-        weightLb = parseWeightLb(value);
-      }
       if (!/customer reviews|best sellers rank|asin/i.test(name)) {
         specs.push({ name, value });
       }
     }
+
+    if (condition) specs.unshift({ name: 'Condition', value: condition });
 
     const imageCandidates = [];
     const mainImg = doc.querySelector('#landingImage, #imgBlkFront');
@@ -455,7 +486,7 @@
       original_price: originalPrice,
       currency,
       shipping_price: shippingPrice,
-      weight_lb: weightLb,
+      ...extractWeightFields(specs, pageUrl, structuredProducts.find((entry) => entry.weight)?.weight),
       available,
       rating: ratingMatch ? Number(ratingMatch[1]) : null,
       review_count: reviewMatch ? Number(reviewMatch[1]) : null,

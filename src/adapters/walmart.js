@@ -7,6 +7,8 @@
     uniqueStrings,
     parseJsonSafe,
     extractJsonLdProducts,
+    extractWeightFields,
+    labeledWeightSpecs,
   } = globalNS.utils;
 
   function resolveWalmartProductUrl(href, itemId) {
@@ -116,13 +118,14 @@
     if (!script) return null;
     const json = parseJsonSafe(script.textContent || '');
     if (!json) return null;
-    return (
+    const product = (
       json?.props?.pageProps?.initialData?.data?.product ||
       json?.props?.pageProps?.initialData?.product ||
       json?.props?.pageProps?.product ||
       findProductNode(json?.props?.pageProps) ||
       null
     );
+    return product ? { ...product, idml: json?.props?.pageProps?.initialData?.data?.idml ?? product.idml } : null;
   }
 
   function extractWalmartPrice(priceObj, field = 'current') {
@@ -440,11 +443,13 @@
         };
       });
 
-      const specs = (productData.idml?.specifications || []).slice(0, 12).map((s) => ({
-        name: cleanText(s.name),
-        value: cleanText(s.value),
+      const specs = (productData.idml?.specifications || []).map((s) => ({
+        name: cleanText(s?.name),
+        value: cleanText(s?.value),
       }));
 
+      const descriptionDoc = new DOMParser().parseFromString(productData.idml?.longDescription || '', 'text/html');
+      const descriptionSpecs = Array.from(descriptionDoc.querySelectorAll('li, p')).flatMap((entry) => labeledWeightSpecs(cleanText(entry.textContent)));
       const categoryPath = (productData.category?.path || []).map((c) => cleanText(c.name)).filter(Boolean);
 
       return {
@@ -455,12 +460,12 @@
         brand: cleanText(productData.brand) || null,
         description: cleanText(productData.shortDescription || productData.detailedDescription || ''),
         bullet_points: [],
-        specifications: specs.filter((s) => s.name && s.value),
+        specifications: specs.filter((s) => s.name && s.value).slice(0, 12),
         price,
         original_price: originalPrice,
         currency,
         shipping_price: null,
-        weight_lb: null,
+        ...extractWeightFields([...specs, ...descriptionSpecs], pageUrl, extractJsonLdProducts(doc).find((entry) => entry.weight)?.weight),
         available: productData.availabilityStatus !== 'OUT_OF_STOCK',
         rating: productData.averageRating ? Number(productData.averageRating) : null,
         review_count: productData.numberOfReviews ? Number(productData.numberOfReviews) : null,
@@ -498,7 +503,7 @@
       original_price: null,
       currency,
       shipping_price: null,
-      weight_lb: null,
+      ...extractWeightFields(Array.from(doc.querySelectorAll('main li')).flatMap((entry) => labeledWeightSpecs(cleanText(entry.textContent))), pageUrl, extractJsonLdProducts(doc).find((entry) => entry.weight)?.weight),
       available: true,
       category: null,
       category_path: [],
