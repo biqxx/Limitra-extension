@@ -1,4 +1,8 @@
-import { resolveShippingWeight, reportedWeight } from '../shipping-weight.js';
+import {
+  DEFAULT_SHIPPING_WEIGHT_SOURCE,
+  resolveShippingWeight,
+  reportedWeight,
+} from '../shipping-weight.js';
 
 const DEFAULT_API_BASE = 'https://api.limitra.com.ng/api/v1';
 const TARGET_HOST_PATTERNS = [
@@ -1213,7 +1217,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           if (existingIdx !== -1) {
             const previous = next[existingIdx];
-            if (previous.weight_source === 'Manual confirmation' || (!entry.weight_lb && previous.weight_source && previous.weight_lb)) {
+            const hasPreviousRealWeight = Boolean(
+              previous.weight_source
+              && previous.weight_source !== DEFAULT_SHIPPING_WEIGHT_SOURCE
+              && previous.weight_lb
+            );
+            const hasIncomingSupplierWeight = Boolean(entry.weight_lb || entry.item_weight_lb || entry.reported_weight_lb);
+            if (previous.weight_source === 'Manual confirmation' || (!hasIncomingSupplierWeight && hasPreviousRealWeight)) {
               entry.weight_lb = previous.weight_lb;
               entry.weight_source = previous.weight_source;
             }

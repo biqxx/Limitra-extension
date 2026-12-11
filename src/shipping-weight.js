@@ -1,4 +1,7 @@
-﻿export function reportedWeight(item) {
+﻿export const DEFAULT_SHIPPING_WEIGHT_LB = 2;
+export const DEFAULT_SHIPPING_WEIGHT_SOURCE = 'Default fallback weight (2 lb)';
+
+export function reportedWeight(item) {
   return item.reported_weight_lb ?? (!item.weight_source ? item.weight_lb : null);
 }
 
@@ -16,5 +19,8 @@ export function resolveShippingWeight(item) {
     }
   }
 
-  return { weight_lb: null, weight_source: null };
+  return {
+    weight_lb: DEFAULT_SHIPPING_WEIGHT_LB,
+    weight_source: DEFAULT_SHIPPING_WEIGHT_SOURCE,
+  };
 }

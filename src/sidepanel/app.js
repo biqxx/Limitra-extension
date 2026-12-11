@@ -1,4 +1,9 @@
-import { resolveShippingWeight, reportedWeight } from '../shipping-weight.js';
+import {
+  DEFAULT_SHIPPING_WEIGHT_LB,
+  DEFAULT_SHIPPING_WEIGHT_SOURCE,
+  resolveShippingWeight,
+  reportedWeight,
+} from '../shipping-weight.js';
 
 let categories = [];
 let activeQueueId = null;
@@ -334,10 +339,16 @@ function renderEditor(item) {
     return Number.isFinite(value) && value > 0 ? value : null;
   };
   const weightPayload = () => {
-    const weight = readWeight();
+    const enteredWeight = readWeight();
+    const weight = enteredWeight ?? DEFAULT_SHIPPING_WEIGHT_LB;
+    const weightSource = enteredWeight == null
+      ? DEFAULT_SHIPPING_WEIGHT_SOURCE
+      : enteredWeight === originalWeight
+        ? shippingWeight.weight_source
+        : 'Manual confirmation';
     return {
       weight_lb: weight,
-      weight_source: weight == null ? null : weight === originalWeight ? shippingWeight.weight_source : 'Manual confirmation',
+      weight_source: weightSource,
       item_weight_lb: item.item_weight_lb ?? null,
       reported_weight_lb: reportedWeight(item),
     };
@@ -551,7 +562,7 @@ function renderEditor(item) {
       return;
     }
 
-    if (publish && readWeight() == null) {
+    if (publish && weightPayload().weight_lb == null) {
       $('ed-status').textContent = 'Enter a shipping weight before publishing.';
       $('ed-weight').focus();
       return;
