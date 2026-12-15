@@ -1236,6 +1236,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         await updateBadge(queue);
         await notifyTabsQueueUpdated();
+        await chrome.storage.local.remove(['currencyWarning']);
         await appendLog('info', 'queue', `Added to Review Queue: ${product.title}`, { queueId });
 
         // Kick off AI review before replying so MV3 keep-alive activates immediately.
@@ -1253,6 +1254,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg?.type === 'LIMITRA_LOG_ERROR') {
     appendLog(msg.level || 'error', msg.scope || 'extension', msg.message, msg.details);
+    return false;
+  }
+
+  if (msg?.type === 'LIMITRA_CURRENCY_WARNING') {
+    if (msg.currency) {
+      chrome.storage.local
+        .set({
+          currencyWarning: {
+            currency: String(msg.currency).toUpperCase(),
+            userMessage: msg.userMessage || null,
+            updatedAt: Date.now(),
+          },
+        })
+        .catch(() => {});
+    } else {
+      chrome.storage.local.remove(['currencyWarning']).catch(() => {});
+    }
     return false;
   }
 

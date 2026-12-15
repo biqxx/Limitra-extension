@@ -256,11 +256,23 @@
 
   function extractAmazonPrice(doc, hostname) {
     // 1. Amazon's exact hidden buybox price input for the currently loaded ASIN
-    const twisterHiddenPrice = doc.querySelector('#twister-plus-price-data-price')?.getAttribute('value');
+    const twisterPriceEl = doc.querySelector('#twister-plus-price-data-price');
+    const twisterHiddenPrice = twisterPriceEl?.getAttribute('value');
     const twisterHiddenCurr = doc.querySelector('#twister-plus-price-data-price-unit')?.getAttribute('value') || '';
     const parsedHidden = parsePrice(twisterHiddenPrice);
     if (parsedHidden) {
-      return { price: parsedHidden, currency: detectCurrency(twisterHiddenCurr, hostname) };
+      const currHint =
+        twisterHiddenCurr.trim() ||
+        cleanText(
+          doc.querySelector(
+            '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen, #corePriceDisplay_desktop_feature_div .a-price-symbol, #corePrice_feature_div .a-price .a-offscreen, #corePrice_feature_div .a-price-symbol, .a-price .a-offscreen, .a-price-symbol'
+          )?.textContent
+        );
+      return {
+        price: parsedHidden,
+        currency: detectCurrency(currHint, hostname),
+        priceNode: twisterPriceEl,
+      };
     }
 
     const selectors = [
@@ -299,17 +311,35 @@
     }
 
     // Fallback: whole + fraction spans
-    const whole = cleanText(
-      doc.querySelector('#corePriceDisplay_desktop_feature_div .a-price-whole, #corePrice_feature_div .a-price-whole, .a-price-whole')?.textContent
-    ).replace(/[^\d]/g, '');
+    const wholeNode = doc.querySelector(
+      '#corePriceDisplay_desktop_feature_div .a-price-whole, #corePrice_feature_div .a-price-whole, .a-price-whole'
+    );
+    const priceContainer = wholeNode?.closest('.a-price');
+    const whole = cleanText(wholeNode?.textContent).replace(/[^\d]/g, '');
     const frac = cleanText(
-      doc.querySelector('#corePriceDisplay_desktop_feature_div .a-price-fraction, #corePrice_feature_div .a-price-fraction, .a-price-fraction')?.textContent
+      (
+        priceContainer?.querySelector('.a-price-fraction') ||
+        doc.querySelector(
+          '#corePriceDisplay_desktop_feature_div .a-price-fraction, #corePrice_feature_div .a-price-fraction, .a-price-fraction'
+        )
+      )?.textContent
     ).replace(/[^\d]/g, '');
     if (whole) {
       const combined = Number(`${whole}.${frac || '00'}`);
       if (Number.isFinite(combined) && combined > 0) {
-        const sym = cleanText(doc.querySelector('.a-price-symbol')?.textContent);
-        return { price: combined, currency: detectCurrency(sym, hostname) };
+        const sym = cleanText(
+          (
+            priceContainer?.querySelector('.a-price-symbol') ||
+            doc.querySelector(
+              '#corePriceDisplay_desktop_feature_div .a-price-symbol, #corePrice_feature_div .a-price-symbol, .a-price-symbol'
+            )
+          )?.textContent
+        );
+        return {
+          price: combined,
+          currency: detectCurrency(sym, hostname),
+          priceNode: priceContainer || wholeNode,
+        };
       }
     }
 
@@ -322,12 +352,79 @@
       if (m) {
         const val = Number(m[1]);
         if (Number.isFinite(val) && val > 0) {
-          return { price: val, currency: detectCurrency('', hostname) };
+          const currMatch = text.match(/"(?:currencyCode|currency)"\s*:\s*"([A-Z]{3})"/i);
+          const currHint =
+            currMatch?.[1] ||
+            cleanText(doc.querySelector('.a-price-symbol')?.textContent) ||
+            '';
+          return { price: val, currency: detectCurrency(currHint, hostname), priceNode: s };
         }
       }
     }
 
-    return { price: null, currency: detectCurrency('', hostname) };
+    return { price: null, currency: detectCurrency('', hostname), priceNode: null };
+  }
+
+  function detectPageCurrency(doc = document, hostname = window.location.hostname) {
+    // 1) Product price element or hidden #twister-plus-price-data-price-unit
+    const extracted = extractAmazonPrice(doc, hostname);
+    if (extracted.price != null || extracted.priceNode) {
+      return extracted.currency;
+    }
+    const twisterUnit = cleanText(
+      doc.querySelector('#twister-plus-price-data-price-unit')?.getAttribute('value') || ''
+    );
+    if (twisterUnit) {
+      return detectCurrency(twisterUnit, hostname);
+    }
+
+    // 2) i18n-prefs cookie on document.cookie (when doc === document)
+    if (doc === document && typeof document.cookie === 'string') {
+      const m = document.cookie.match(/(?:^|;\s*)i18n-prefs=([^;]+)/i);
+      if (m) {
+        const cookieVal = decodeURIComponent(m[1]).trim().toUpperCase();
+        if (/^[A-Z]{3}$/.test(cookieVal)) return cookieVal;
+        if (cookieVal) return detectCurrency(cookieVal, hostname);
+      }
+    }
+
+    // 3) Amazon nav/footer currency indicator
+    const icpNodes = doc.querySelectorAll(
+      '#icp-touch-link-cop .icp-color-base, #icp-touch-link-cop, #icp-nav-flyout'
+    );
+    for (const node of icpNodes) {
+      const txt = cleanText(node?.textContent || '');
+      if (txt && /(?:\bNGN\b|₦|\bEUR\b|€|\bGBP\b|£|\bCAD\b|CA\$|\bUSD\b|\$)/i.test(txt)) {
+        return detectCurrency(txt, hostname);
+      }
+    }
+
+    // 4) Any visible search-card price symbol
+    const symbols = doc.querySelectorAll('.a-price-symbol');
+    for (const sym of symbols) {
+      const txt = cleanText(sym?.textContent || '');
+      if (txt) {
+        return detectCurrency(txt, hostname);
+      }
+    }
+
+    // 5) Fallback to hostname default
+    return detectCurrency('', hostname);
+  }
+
+  function createNonUsdError(currency, scope = 'single') {
+    const curr = String(currency || 'NON-USD').toUpperCase();
+    const isBulk = scope === 'bulk';
+    const message = isBulk
+      ? `Blocked bulk scan: Amazon currency is ${curr} (expected USD). Verify US proxy is active and reload.`
+      : `Blocked: Amazon currency is ${curr} (expected USD). Verify US proxy is active and reload.`;
+    const err = new Error(message);
+    err.code = 'NON_USD_CURRENCY';
+    err.currency = curr;
+    err.userMessage = isBulk
+      ? `Blocked: Page is showing ${curr} instead of USD. Enable the US proxy in Account, reload the page, and re-run "Add All on Page".`
+      : `Blocked: Page is showing ${curr} instead of USD. Ensure the US proxy is enabled in Account, reload the page, and try again.`;
+    return err;
   }
 
   function extractOfferCondition(doc, priceNode, price, currency, products) {
@@ -359,21 +456,35 @@
     return conditions.size === 1 ? [...conditions][0] : null;
   }
 
-  function extractProduct(doc = document, pageUrl = window.location.href) {
+  function extractProduct(doc = document, pageUrl = window.location.href, options = {}) {
+    const requireUsd = options?.requireUsd !== false;
     const asin =
       extractAsin(pageUrl) ||
       doc.querySelector('#ASIN')?.value ||
       doc.querySelector('[data-asin]')?.getAttribute('data-asin');
     if (!asin) return null;
 
+    const hostname = (() => {
+      try {
+        return new URL(pageUrl, window.location.origin).hostname || window.location.hostname;
+      } catch {
+        return window.location.hostname;
+      }
+    })();
+
+    const { price, currency, priceNode } = extractAmazonPrice(doc, hostname);
+    const detectedCurrency = price != null ? currency : detectPageCurrency(doc, hostname);
+    if (requireUsd && detectedCurrency !== 'USD') {
+      throw createNonUsdError(detectedCurrency, 'single');
+    }
+
     const title = cleanText(doc.querySelector('#productTitle, #title')?.textContent);
     const brand = cleanText(
       doc.querySelector('#bylineInfo')?.textContent?.replace(/^(Visit the|Brand:)\s*/i, '').replace(/\s*Store$/i, '')
     );
 
-    const { price, currency, priceNode } = extractAmazonPrice(doc, window.location.hostname);
     const structuredProducts = extractJsonLdProducts(doc);
-    const condition = extractOfferCondition(doc, priceNode, price, currency, structuredProducts);
+    const condition = extractOfferCondition(doc, priceNode, price, detectedCurrency, structuredProducts);
     const originalPriceText =
       doc.querySelector('#corePriceDisplay_desktop_feature_div [data-a-strike="true"] .a-offscreen')?.textContent ||
       doc.querySelector('.basisPrice .a-offscreen')?.textContent ||
@@ -471,7 +582,7 @@
     const reviewText = cleanText(doc.querySelector('#acrCustomerReviewText')?.textContent || '');
     const reviewMatch = reviewText.replace(/,/g, '').match(/(\d+)/);
 
-    const variants = extractTwisterVariants(doc, price, currency, images, asin);
+    const variants = extractTwisterVariants(doc, price, detectedCurrency, images, asin);
 
     return {
       source: 'amazon',
@@ -484,7 +595,7 @@
       specifications: specs.slice(0, 12),
       price,
       original_price: originalPrice,
-      currency,
+      currency: detectedCurrency,
       shipping_price: shippingPrice,
       ...extractWeightFields(specs, pageUrl, structuredProducts.find((entry) => entry.weight)?.weight),
       available,
@@ -703,6 +814,8 @@
     matchesHost: (host) => /(^|\.)amazon\.(com|co\.uk|ca|de|fr)$/i.test(host),
     isProductPage,
     findProductCards,
+    detectPageCurrency,
+    createNonUsdError,
     extractProduct,
     extractPriceOnly,
     getTwisterContext,

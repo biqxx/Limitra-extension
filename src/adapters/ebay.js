@@ -64,74 +64,132 @@
     return '';
   }
 
-  function extractMoneyCandidates(node, out = [], depth = 0) {
-    if (node == null || depth > 4) return out;
-    if (typeof node === 'number' || typeof node === 'string') {
-      const s = cleanText(node);
-      if (s) out.push(s);
-      return out;
-    }
-    if (Array.isArray(node)) {
-      const joined = cleanText(node.map((t) => (typeof t === 'string' ? t : t?.text || '')).join(' '));
-      if (joined) out.push(joined);
-      return out;
-    }
-    if (typeof node === 'object') {
-      if (Array.isArray(node.textSpans)) {
-        const spanText = cleanText(node.textSpans.map((t) => t?.text || '').join(' '));
-        if (spanText) out.push(spanText);
-      }
-      if (typeof node.accessibilityText === 'string' && node.accessibilityText.trim()) {
-        out.push(cleanText(node.accessibilityText));
-      }
-      if (typeof node.displayPrice === 'string' && node.displayPrice.trim()) {
-        out.push(cleanText(node.displayPrice));
-      }
-      if (typeof node.formattedValue === 'string' && node.formattedValue.trim()) {
-        out.push(cleanText(node.formattedValue));
-      }
-      if (typeof node.text === 'string' && node.text.trim()) {
-        out.push(cleanText(node.text));
-      }
-
-      const nestedKeys = ['convertedFromValue', 'value', 'price', 'amount', 'convertedFromPrice'];
-      for (const key of nestedKeys) {
-        if (node[key] != null) {
-          extractMoneyCandidates(node[key], out, depth + 1);
-        }
-      }
-    }
-    return out;
-  }
-
   function candidateMatchesCurrency(text, preferredCurrency) {
     if (!preferredCurrency) return false;
     const raw = String(text || '').toUpperCase();
     if (preferredCurrency === 'USD') return /US\s*\$|\bUSD\b|^\s*\$/.test(raw);
     if (preferredCurrency === 'GBP') return /£|\bGBP\b/.test(raw);
     if (preferredCurrency === 'EUR') return /€|\bEUR\b/.test(raw);
-    if (preferredCurrency === 'CAD') return /CA\$|\bCAD\b/.test(raw);
+    if (preferredCurrency === 'CAD') return /CA\$|\bC\s*\$|\bCAD\b/.test(raw);
     if (preferredCurrency === 'NGN') return /₦|\bNGN\b/.test(raw);
     return raw.includes(preferredCurrency);
   }
 
-  function extractEbayMoney(node, preferredCurrency = null) {
-    if (node == null) return null;
+  function isUsdCandidate(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    if (candidateMatchesCurrency(raw, 'USD')) return true;
+    return !/(?:AU|NZ|HK|SG|CA|C)\s*\$/i.test(raw) && detectCurrency(raw) === 'USD';
+  }
+
+  function detectEbayTextCurrency(text, hostname = '') {
+    const raw = String(text || '');
+    if (/\bC\s*\$/i.test(raw)) return 'CAD';
+    if (/\bAU\s*\$/i.test(raw)) return 'AUD';
+    if (/\bNZ\s*\$/i.test(raw)) return 'NZD';
+    if (/\bHK\s*\$/i.test(raw)) return 'HKD';
+    if (/\bSG\s*\$/i.test(raw)) return 'SGD';
+    return detectCurrency(raw, hostname);
+  }
+
+  function detectCandidateCurrency(text, fallbackCurrency = null) {
+    const raw = String(text || '');
+    if (!raw.trim()) return fallbackCurrency;
+    if (candidateMatchesCurrency(raw, 'USD')) return 'USD';
+    if (candidateMatchesCurrency(raw, 'GBP')) return 'GBP';
+    if (candidateMatchesCurrency(raw, 'EUR')) return 'EUR';
+    if (candidateMatchesCurrency(raw, 'CAD')) return 'CAD';
+    if (candidateMatchesCurrency(raw, 'NGN')) return 'NGN';
+    return fallbackCurrency;
+  }
+
+  function extractMoneyEntries(node, out = [], depth = 0, inheritedCurrency = null) {
+    if (node == null || depth > 4) return out;
     if (typeof node === 'number' || typeof node === 'string') {
-      return parsePrice(node);
+      const s = cleanText(node);
+      if (s) {
+        out.push({
+          text: s,
+          currency: detectCandidateCurrency(s, inheritedCurrency),
+        });
+      }
+      return out;
     }
-    const candidates = extractMoneyCandidates(node);
+    if (Array.isArray(node)) {
+      const joined = cleanText(node.map((t) => (typeof t === 'string' ? t : t?.text || '')).join(' '));
+      if (joined) {
+        out.push({
+          text: joined,
+          currency: detectCandidateCurrency(joined, inheritedCurrency),
+        });
+      }
+      return out;
+    }
+    if (typeof node === 'object') {
+      const nodeCurrency =
+        typeof node.currency === 'string' && node.currency.trim()
+          ? node.currency.trim().toUpperCase()
+          : typeof node.currencyCode === 'string' && node.currencyCode.trim()
+            ? node.currencyCode.trim().toUpperCase()
+            : typeof node.priceCurrency === 'string' && node.priceCurrency.trim()
+              ? node.priceCurrency.trim().toUpperCase()
+              : inheritedCurrency;
+
+      if (Array.isArray(node.textSpans)) {
+        const spanText = cleanText(node.textSpans.map((t) => t?.text || '').join(' '));
+        if (spanText) {
+          out.push({
+            text: spanText,
+            currency: detectCandidateCurrency(spanText, nodeCurrency),
+          });
+        }
+      }
+      for (const field of ['accessibilityText', 'displayPrice', 'formattedValue', 'text']) {
+        if (typeof node[field] === 'string' && node[field].trim()) {
+          const valText = cleanText(node[field]);
+          out.push({
+            text: valText,
+            currency: detectCandidateCurrency(valText, nodeCurrency),
+          });
+        }
+      }
+
+      const nestedKeys = ['convertedFromPrice', 'convertedFromValue', 'convertedPrice', 'value', 'price', 'amount'];
+      for (const key of nestedKeys) {
+        if (node[key] != null) {
+          extractMoneyEntries(node[key], out, depth + 1, nodeCurrency);
+        }
+      }
+    }
+    return out;
+  }
+
+  function extractEbayMoneyFromFields(nodes, preferredCurrency = null, fxRatio = null) {
+    const entries = [];
+    for (const node of nodes) {
+      if (node != null) extractMoneyEntries(node, entries);
+    }
     if (preferredCurrency) {
-      for (const c of candidates) {
-        if (candidateMatchesCurrency(c, preferredCurrency)) {
-          const parsed = parsePrice(c);
+      for (const entry of entries) {
+        if (
+          entry.currency === preferredCurrency ||
+          candidateMatchesCurrency(entry.text, preferredCurrency)
+        ) {
+          const parsed = parsePrice(entry.text);
           if (parsed != null) return parsed;
         }
       }
     }
-    for (const c of candidates) {
-      const parsed = parsePrice(c);
-      if (parsed != null) return parsed;
+    for (const entry of entries) {
+      const parsed = parsePrice(entry.text);
+      if (parsed == null) continue;
+      if (preferredCurrency === 'USD' && fxRatio != null) {
+        return Number((parsed * fxRatio).toFixed(2));
+      }
+      if (preferredCurrency === 'USD' && entry.currency && entry.currency !== 'USD') {
+        continue;
+      }
+      return parsed;
     }
     return null;
   }
@@ -462,7 +520,7 @@
     });
   }
 
-  function extractEbayVariants(doc, currency, baseImages, basePrice = null) {
+  function extractEbayVariants(doc, currency, baseImages, basePrice = null, fxRatio = null) {
     const variants = [];
     const { variationMap, menuModels, menuItemMap } = parseMskuFromScripts(doc);
     const domLabels = extractDomMenuLabels(doc);
@@ -537,21 +595,29 @@
         );
         if (entryImg) variantImages.unshift(entryImg);
 
-        const ownPriceVal =
-          extractEbayMoney(entry.price, currency) ??
-          extractEbayMoney(entry.binModel?.price, currency) ??
-          extractEbayMoney(entry.binModel?.price?.price, currency) ??
-          extractEbayMoney(entry.convertedFromPrice, currency) ??
-          extractEbayMoney(entry.binModel?.convertedPrice, currency) ??
-          null;
+        const ownPriceVal = extractEbayMoneyFromFields(
+          [
+            entry.price,
+            entry.binModel?.price,
+            entry.binModel?.price?.price,
+            entry.convertedFromPrice,
+            entry.binModel?.convertedPrice,
+          ],
+          currency,
+          fxRatio
+        );
         const priceVal = ownPriceVal ?? basePrice ?? null;
 
-        const origPriceVal =
-          extractEbayMoney(entry.originalPrice, currency) ??
-          extractEbayMoney(entry.strikethroughPrice, currency) ??
-          extractEbayMoney(entry.binModel?.originalPrice, currency) ??
-          extractEbayMoney(entry.binModel?.strikethroughPrice, currency) ??
-          null;
+        const origPriceVal = extractEbayMoneyFromFields(
+          [
+            entry.originalPrice,
+            entry.strikethroughPrice,
+            entry.binModel?.originalPrice,
+            entry.binModel?.strikethroughPrice,
+          ],
+          currency,
+          fxRatio
+        );
 
         const rawQty =
           entry.quantityAvailable ?? entry.availableQuantity ?? entry.qtyAvailable ?? null;
@@ -663,15 +729,25 @@
         const val = cleanText(hv.name || hv.sku || '');
         if (!val) continue;
         const offer = Array.isArray(hv.offers) ? hv.offers[0] : hv.offers;
+        const rawOfferPrice = parsePrice(offer?.price);
+        const offerCurrency = offer?.priceCurrency ? String(offer.priceCurrency).toUpperCase() : null;
+        let ldPrice = rawOfferPrice;
+        let ldCurrency = offerCurrency || currency;
+        if (currency === 'USD' && offerCurrency && offerCurrency !== 'USD') {
+          ldPrice = rawOfferPrice != null && fxRatio != null
+            ? Number((rawOfferPrice * fxRatio).toFixed(2))
+            : null;
+          ldCurrency = 'USD';
+        }
         variants.push({
           id: String(hv.sku || val),
           sku: hv.sku ? String(hv.sku) : null,
           label: 'Option',
           value: val,
           selected_options: { Option: val },
-          price: parsePrice(offer?.price) ?? basePrice ?? null,
+          price: ldPrice ?? basePrice ?? null,
           original_price: null,
-          currency: offer?.priceCurrency || currency,
+          currency: ldCurrency,
           available: !/OutOfStock/i.test(String(offer?.availability || '')),
           stock: null,
           images: hv.image
@@ -689,15 +765,25 @@
         if (!offer || typeof offer !== 'object') continue;
         const val = cleanText(offer.name || offer.sku || '');
         if (!val) continue;
+        const rawOfferPrice = parsePrice(offer.price);
+        const offerCurrency = offer.priceCurrency ? String(offer.priceCurrency).toUpperCase() : null;
+        let ldPrice = rawOfferPrice;
+        let ldCurrency = offerCurrency || currency;
+        if (currency === 'USD' && offerCurrency && offerCurrency !== 'USD') {
+          ldPrice = rawOfferPrice != null && fxRatio != null
+            ? Number((rawOfferPrice * fxRatio).toFixed(2))
+            : null;
+          ldCurrency = 'USD';
+        }
         variants.push({
           id: String(offer.sku || val),
           sku: offer.sku ? String(offer.sku) : null,
           label: 'Option',
           value: val,
           selected_options: { Option: val },
-          price: parsePrice(offer.price) ?? basePrice ?? null,
+          price: ldPrice ?? basePrice ?? null,
           original_price: null,
-          currency: offer.priceCurrency || currency,
+          currency: ldCurrency,
           available: !/OutOfStock/i.test(String(offer.availability || '')),
           stock: null,
           images: baseImages.slice(0, 1),
@@ -723,14 +809,96 @@
       doc.querySelector(
         '.x-price-was span.ux-textspans, .ux-textspans--STRIKETHROUGH, #orgPrc'
       )?.textContent || '';
-    const currency = detectCurrency(priceText || originalPriceText, window.location.hostname);
-    const price = parsePrice(priceText);
-    const originalPrice = parsePrice(originalPriceText);
-
-    const shippingText = cleanText(
-      doc.querySelector('.ux-labels-values--shipping .ux-labels-values__values-content')?.textContent
+    const nativeCurrency = detectEbayTextCurrency(
+      priceText || originalPriceText,
+      window.location.hostname
     );
-    const shippingPrice = /free/i.test(shippingText) ? 0 : parsePrice(shippingText);
+    const nativePrice = parsePrice(priceText);
+    let currency = nativeCurrency;
+    let price = nativePrice;
+    let fxRatio = null;
+
+    if (nativeCurrency !== 'USD') {
+      const approxEls = Array.from(
+        doc.querySelectorAll(
+          '.x-price-approx__price span.ux-textspans, .x-price-approx__price, [data-testid="x-price-approx"], #convbinPrice, #convbidPrice'
+        )
+      );
+      for (const el of approxEls) {
+        const approxText = cleanText(el.textContent);
+        if (!approxText || !isUsdCandidate(approxText)) continue;
+        const usdVal = parsePrice(approxText);
+        if (usdVal != null && usdVal > 0) {
+          price = usdVal;
+          currency = 'USD';
+          fxRatio = nativePrice != null && nativePrice > 0 ? usdVal / nativePrice : null;
+          break;
+        }
+      }
+    }
+
+    let originalPrice = parsePrice(originalPriceText);
+    if (currency === 'USD' && nativeCurrency !== 'USD') {
+      let usdOrig = null;
+      const origEls = Array.from(
+        doc.querySelectorAll(
+          '.x-price-was-approx__price span.ux-textspans, .x-price-was-approx__price, .x-price-was span.ux-textspans, .x-price-was, .ux-textspans--STRIKETHROUGH, #orgPrc'
+        )
+      );
+      for (const el of origEls) {
+        const txt = cleanText(el.textContent);
+        if (txt && isUsdCandidate(txt)) {
+          const parsed = parsePrice(txt);
+          if (parsed != null) {
+            usdOrig = parsed;
+            break;
+          }
+        }
+      }
+      if (usdOrig == null && originalPriceText) {
+        const usdMatch = originalPriceText.match(/(?:US\s*\$|\bUSD\s*)\s*([\d,]+(?:\.\d{1,2})?)/i);
+        if (usdMatch) usdOrig = parsePrice(usdMatch[1]);
+      }
+      if (usdOrig != null) {
+        originalPrice = usdOrig;
+      } else if (originalPrice != null) {
+        originalPrice = fxRatio != null ? Number((originalPrice * fxRatio).toFixed(2)) : null;
+      }
+    }
+
+    const shippingContainer = doc.querySelector(
+      '.ux-labels-values--shipping .ux-labels-values__values-content'
+    );
+    const shippingText = cleanText(shippingContainer?.textContent);
+    let shippingPrice = /free/i.test(shippingText) ? 0 : parsePrice(shippingText);
+    if (shippingPrice !== 0 && currency === 'USD' && nativeCurrency !== 'USD') {
+      let usdShip = null;
+      const shipNodes = shippingContainer
+        ? Array.from(shippingContainer.querySelectorAll('span, div'))
+        : [];
+      for (const el of shipNodes) {
+        const txt = cleanText(el.textContent);
+        if (txt && isUsdCandidate(txt) && detectEbayTextCurrency(txt) === 'USD') {
+          const parsed = parsePrice(txt);
+          if (parsed != null) {
+            usdShip = parsed;
+            break;
+          }
+        }
+      }
+      if (usdShip == null && shippingText) {
+        const usdMatch = shippingText.match(/(?:US\s*\$|\bUSD\s*)\s*([\d,]+(?:\.\d{1,2})?)/i);
+        if (usdMatch) usdShip = parsePrice(usdMatch[1]);
+      }
+      if (usdShip != null) {
+        shippingPrice = usdShip;
+      } else if (shippingPrice != null) {
+        const shipCurr = detectEbayTextCurrency(shippingText, window.location.hostname);
+        if (shipCurr !== 'USD' || /[£€]|CA\$|\bC\s*\$/i.test(shippingText)) {
+          shippingPrice = fxRatio != null ? Number((shippingPrice * fxRatio).toFixed(2)) : null;
+        }
+      }
+    }
 
     const specs = [];
     let brand = null;
@@ -784,7 +952,7 @@
     const description =
       cleanText(doc.querySelector('meta[name="description"]')?.getAttribute('content')) || title;
 
-    const rawVariants = extractEbayVariants(doc, currency, images, price);
+    const rawVariants = extractEbayVariants(doc, currency, images, price, fxRatio);
     const resolvedPrice =
       price ?? rawVariants.find((v) => v.price != null && Number(v.price) > 0)?.price ?? null;
     const variants = rawVariants.map((v) => ({
@@ -820,7 +988,7 @@
   function extractPriceOnly(doc = document, pageUrl = window.location.href, preferredCurrency = null) {
     const primaryEls = Array.from(
       doc.querySelectorAll(
-        '.x-price-primary span.ux-textspans, [data-testid="x-price-primary"] span.ux-textspans, .x-price-approx__price span.ux-textspans, #prcIsum, #mm-saleDscPrc'
+        '.x-price-primary span.ux-textspans, [data-testid="x-price-primary"] span.ux-textspans, .x-price-approx__price span.ux-textspans, .x-price-approx__price, [data-testid="x-price-approx"], #convbinPrice, #convbidPrice, #prcIsum, #mm-saleDscPrc'
       )
     );
     const texts = primaryEls.map((el) => cleanText(el.textContent)).filter(Boolean);
@@ -830,7 +998,11 @@
     let price = null;
     if (preferredCurrency) {
       for (const t of texts) {
-        if (candidateMatchesCurrency(t, preferredCurrency)) {
+        if (
+          preferredCurrency === 'USD'
+            ? isUsdCandidate(t)
+            : candidateMatchesCurrency(t, preferredCurrency)
+        ) {
           const p = parsePrice(t);
           if (p != null) {
             price = p;

@@ -49,6 +49,7 @@ main { padding: 12px 14px 28px; }
 .hidden { display: none !important; }
 
 .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+.status-error { color: #fca5a5 !important; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 
 .card {

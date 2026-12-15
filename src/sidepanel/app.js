@@ -82,7 +82,20 @@ async function loadState() {
     'errorLogs',
     'procurementQueue',
     'procurementCartRun',
+    'currencyWarning',
   ]);
+
+  if (state.currencyWarning?.currency) {
+    const bulkStatusEl = $('bulk-status');
+    if (
+      state.currencyWarning.userMessage &&
+      bulkStatusEl &&
+      (!bulkStatusEl.textContent.trim() || bulkStatusEl.classList.contains('status-error'))
+    ) {
+      bulkStatusEl.textContent = state.currencyWarning.userMessage;
+      bulkStatusEl.classList.add('status-error');
+    }
+  }
 
   const proxy = state.proxyConfig || {};
   $('proxy-enabled').checked = Boolean(proxy.enabled);
@@ -691,6 +704,7 @@ $('btn-bulk-scan').addEventListener('click', async () => {
   const btn = $('btn-bulk-scan');
   btn.disabled = true;
   btn.textContent = 'Scanning…';
+  $('bulk-status').classList.remove('status-error');
   $('bulk-status').textContent = 'Extracting all products on the active supplier page…';
 
   const progressListener = (changes) => {
@@ -710,12 +724,18 @@ $('btn-bulk-scan').addEventListener('click', async () => {
       limit: 24,
     });
     if (res?.ok) {
+      $('bulk-status').classList.remove('status-error');
       $('bulk-status').textContent = `Added ${res.added} product(s) to Review (${res.failed} failed). Click "Run AI on All" next.`;
+    } else if (res?.code === 'NON_USD_CURRENCY') {
+      $('bulk-status').classList.add('status-error');
+      $('bulk-status').textContent = res.error || 'Non-USD currency detected.';
     } else {
+      $('bulk-status').classList.add('status-error');
       $('bulk-status').textContent = res?.error || 'Could not bulk-scan this page.';
     }
     await loadState();
   } catch (err) {
+    $('bulk-status').classList.add('status-error');
     $('bulk-status').textContent = err?.message || 'Open an Amazon, eBay, Walmart, or Macy\'s search/category page first.';
   } finally {
     chrome.storage.onChanged.removeListener(progressListener);
@@ -731,6 +751,7 @@ async function runBulkImport(publish) {
     : reviewQueue;
 
   if (!targets.length) {
+    $('bulk-status').classList.remove('status-error');
     $('bulk-status').textContent = 'No products in queue to import.';
     return;
   }
@@ -741,17 +762,24 @@ async function runBulkImport(publish) {
   draftBtn.disabled = true;
 
   let succeeded = 0;
-  let skipped = 0;
+  let nonUsdSkipped = 0;
+  let otherSkipped = 0;
 
   try {
+    $('bulk-status').classList.remove('status-error');
     for (let i = 0; i < targets.length; i += 1) {
       const item = targets[i];
       $('bulk-status').textContent = `${publish ? 'Publishing' : 'Saving draft'} ${i + 1}/${targets.length}: ${item.reviewed_name || item.title}…`;
 
+      if ((item.currency || 'USD').toUpperCase() !== 'USD') {
+        nonUsdSkipped += 1;
+        continue;
+      }
+
       const categoryId = Number(item.reviewed_category_id);
       const price = Number(item.price);
       if (!categoryId || !Number.isFinite(price) || price <= 0 || (publish && resolveShippingWeight(item).weight_lb == null)) {
-        skipped += 1;
+        otherSkipped += 1;
         continue;
       }
 
@@ -792,11 +820,18 @@ async function runBulkImport(publish) {
         selectedQueueIds.delete(item.queue_id);
         succeeded += 1;
       } else {
-        skipped += 1;
+        otherSkipped += 1;
       }
     }
 
-    $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (missing category, price, or weight, or rejected by the API).`;
+    const skipped = nonUsdSkipped + otherSkipped;
+    if (nonUsdSkipped > 0 && otherSkipped === 0) {
+      $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (${nonUsdSkipped} non-USD price — enable the US proxy in Account, reload, and re-scan).`;
+    } else if (nonUsdSkipped > 0 && otherSkipped > 0) {
+      $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (${nonUsdSkipped} non-USD price — enable the US proxy in Account, reload, and re-scan; ${otherSkipped} missing category, price, or weight, or rejected by API).`;
+    } else {
+      $('bulk-status').textContent = `Bulk ${publish ? 'publish' : 'draft'} done: ${succeeded} succeeded, ${skipped} skipped (missing category, price, or weight, or rejected by the API).`;
+    }
     await loadState();
   } finally {
     pubBtn.disabled = false;
@@ -822,8 +857,38 @@ $('btn-scan-tab').addEventListener('click', async () => {
   if (!tab?.id) return;
   const res = await chrome.tabs.sendMessage(tab.id, { type: 'LIMITRA_EXTRACT_CURRENT' }).catch(() => null);
   if (res?.ok && res.product) {
+    $('bulk-status').classList.remove('status-error');
+    $('bulk-status').textContent = '';
     await chrome.runtime.sendMessage({ type: 'LIMITRA_ADD_TO_REVIEW', payload: res.product });
     loadState();
+  } else if (res && res.ok === false) {
+    if (res.code === 'NON_USD_CURRENCY') {
+      $('bulk-status').classList.add('status-error');
+      $('bulk-status').textContent = res.userMessage || res.error || 'Non-USD currency detected.';
+      chrome.runtime
+        .sendMessage({
+          type: 'LIMITRA_CURRENCY_WARNING',
+          currency: res.currency,
+          userMessage: res.userMessage || res.error,
+        })
+        .catch(() => {});
+      chrome.runtime
+        .sendMessage({
+          type: 'LIMITRA_LOG_ERROR',
+          level: 'error',
+          scope: 'extract:amazon',
+          message: res.error || `Blocked: Amazon currency is ${res.currency} (expected USD).`,
+          details: {
+            url: tab.url,
+            detected_currency: res.currency,
+            required_currency: 'USD',
+          },
+        })
+        .catch(() => {});
+    } else {
+      $('bulk-status').classList.add('status-error');
+      $('bulk-status').textContent = res.userMessage || res.error || 'Could not scan this page.';
+    }
   }
 });
 
@@ -1342,8 +1407,38 @@ async function fetchCategories(forceRefresh = false) {
   if (res?.ok) categories = res.categories || [];
 }
 
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === 'LIMITRA_CURRENCY_WARNING') {
+    if (msg.currency) {
+      if (msg.userMessage && $('bulk-status')) {
+        $('bulk-status').textContent = msg.userMessage;
+        $('bulk-status').classList.add('status-error');
+      }
+    } else {
+      if ($('bulk-status')?.classList.contains('status-error')) {
+        $('bulk-status').textContent = '';
+        $('bulk-status').classList.remove('status-error');
+      }
+    }
+  }
+});
+
 chrome.storage.onChanged.addListener((changes) => {
   if (changes && Object.keys(changes).length === 1 && changes.variantFetchProgress) return;
+  if (changes?.currencyWarning) {
+    const nextWarn = changes.currencyWarning.newValue;
+    if (nextWarn?.currency) {
+      if (nextWarn.userMessage && $('bulk-status')) {
+        $('bulk-status').textContent = nextWarn.userMessage;
+        $('bulk-status').classList.add('status-error');
+      }
+    } else if (changes.currencyWarning.oldValue) {
+      if ($('bulk-status')?.classList.contains('status-error')) {
+        $('bulk-status').textContent = '';
+        $('bulk-status').classList.remove('status-error');
+      }
+    }
+  }
   loadState();
 });
 

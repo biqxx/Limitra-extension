@@ -117,21 +117,40 @@
       const k = keyOf(product.source, product.external_product_id);
       queuedKeys.add(k);
       setButtonVisual(btn, 'queued', compact);
+      chrome.runtime
+        .sendMessage({ type: 'LIMITRA_CURRENCY_WARNING', currency: null })
+        .catch(() => {});
     } catch (err) {
       const errMsg = err?.message || 'Extract error';
       console.warn('[Limitra Extension] Extract error:', errMsg);
+      const isNonUsd = err?.code === 'NON_USD_CURRENCY';
       chrome.runtime
         .sendMessage({
           type: 'LIMITRA_LOG_ERROR',
           level: 'error',
           scope: `extract:${adapter.name}`,
           message: errMsg,
-          details: { url: window.location.href },
+          details: isNonUsd
+            ? {
+                url: window.location.href,
+                detected_currency: err.currency,
+                required_currency: 'USD',
+              }
+            : { url: window.location.href },
         })
         .catch(() => {});
+      if (isNonUsd) {
+        chrome.runtime
+          .sendMessage({
+            type: 'LIMITRA_CURRENCY_WARNING',
+            currency: err.currency,
+            userMessage: err.userMessage,
+          })
+          .catch(() => {});
+      }
       setButtonVisual(btn, 'idle', compact);
       btn.querySelector('.txt').textContent = 'Retry';
-      btn.title = errMsg;
+      btn.title = isNonUsd ? err.userMessage || errMsg : errMsg;
     }
   }
 
@@ -139,7 +158,7 @@
     if (!adapter.isProductPage(window.location.href)) return;
     if (document.querySelector('.limitra-detail-fab')) return;
 
-    const preview = adapter.extractProduct(document, window.location.href);
+    const preview = adapter.extractProduct(document, window.location.href, { requireUsd: false });
     const k = preview ? keyOf(preview.source, preview.external_product_id) : '';
     const { host, btn } = createCartButton('Add this product & variations to Limitra Review');
     host.classList.add('limitra-detail-fab');
@@ -209,13 +228,65 @@
         const product = adapter.extractProduct(document, window.location.href);
         sendResponse({ ok: Boolean(product), product });
       } catch (err) {
-        sendResponse({ ok: false, error: err?.message || 'Extraction failed' });
+        sendResponse({
+          ok: false,
+          code: err?.code || null,
+          currency: err?.currency || null,
+          error: err?.message || 'Extraction failed',
+          userMessage: err?.userMessage || err?.message || 'Extraction failed',
+        });
       }
       return true;
     }
 
     if (msg?.type === 'LIMITRA_BULK_EXTRACT_CARDS') {
       (async () => {
+        if (typeof adapter.detectPageCurrency === 'function') {
+          const pageCurrency = adapter.detectPageCurrency(document, window.location.hostname);
+          if (pageCurrency && pageCurrency !== 'USD') {
+            const err =
+              typeof adapter.createNonUsdError === 'function'
+                ? adapter.createNonUsdError(pageCurrency, 'bulk')
+                : Object.assign(
+                    new Error(
+                      `Blocked bulk scan: ${adapter.label || adapter.name} currency is ${pageCurrency} (expected USD). Verify US proxy is active and reload.`
+                    ),
+                    {
+                      code: 'NON_USD_CURRENCY',
+                      currency: pageCurrency,
+                      userMessage: `Blocked: Page is showing ${pageCurrency} instead of USD. Enable the US proxy in Account, reload the page, and re-run "Add All on Page".`,
+                    }
+                  );
+            chrome.runtime
+              .sendMessage({
+                type: 'LIMITRA_LOG_ERROR',
+                level: 'error',
+                scope: `bulk-extract:${adapter.name}`,
+                message: err.message,
+                details: {
+                  url: window.location.href,
+                  detected_currency: pageCurrency,
+                  required_currency: 'USD',
+                },
+              })
+              .catch(() => {});
+            chrome.runtime
+              .sendMessage({
+                type: 'LIMITRA_CURRENCY_WARNING',
+                currency: pageCurrency,
+                userMessage: err.userMessage,
+              })
+              .catch(() => {});
+            sendResponse({
+              ok: false,
+              code: 'NON_USD_CURRENCY',
+              currency: pageCurrency,
+              error: err.userMessage,
+            });
+            return;
+          }
+        }
+
         const cards = adapter.findProductCards(document);
         const limit = Math.min(cards.length, Number(msg.limit || 24));
         let added = 0;
@@ -249,6 +320,35 @@
               failed += 1;
             }
           } catch (err) {
+            if (err?.code === 'NON_USD_CURRENCY') {
+              chrome.runtime
+                .sendMessage({
+                  type: 'LIMITRA_LOG_ERROR',
+                  level: 'error',
+                  scope: `bulk-extract:${adapter.name}`,
+                  message: err.message,
+                  details: {
+                    url: card.productUrl,
+                    detected_currency: err.currency,
+                    required_currency: 'USD',
+                  },
+                })
+                .catch(() => {});
+              chrome.runtime
+                .sendMessage({
+                  type: 'LIMITRA_CURRENCY_WARNING',
+                  currency: err.currency,
+                  userMessage: err.userMessage || err.message,
+                })
+                .catch(() => {});
+              sendResponse({
+                ok: false,
+                code: 'NON_USD_CURRENCY',
+                currency: err.currency,
+                error: err.userMessage || err.message,
+              });
+              return;
+            }
             failed += 1;
             chrome.runtime
               .sendMessage({
@@ -262,6 +362,9 @@
           }
         }
         updateAllButtons();
+        chrome.runtime
+          .sendMessage({ type: 'LIMITRA_CURRENCY_WARNING', currency: null })
+          .catch(() => {});
         sendResponse({ ok: true, total: limit, added, failed });
       })();
       return true;
